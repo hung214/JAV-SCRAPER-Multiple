@@ -41,6 +41,7 @@ JAVDB API 核心模块
 """
 
 import re
+import os
 import json
 import threading
 import time
@@ -57,6 +58,48 @@ from utils import JSONExporter, ImageDownloader, MagnetExporter, DataProcessor
 from lib.logger import get_logger
 
 log = get_logger(__name__)
+
+
+def _prepare_local_ca_bundle() -> str:
+    """把 certifi 的 CA 捆绑包复制到本机目录并返回其路径。
+
+    打包版常被放在 NAS/映射盘（如 Z:\）上运行，curl 无法从这类网络路径
+    读取 CAfile（curl error 77）；复制到本机用户目录后即可正常校验 TLS。
+    复制失败时退回 certifi 原路径（本机运行场景不受影响）。
+    """
+    try:
+        import certifi
+        import shutil
+        src = certifi.where()
+        local_dir = config.DATA_DIR
+        local_dir.mkdir(parents=True, exist_ok=True)
+        dst = local_dir / "cacert.pem"
+        if (not dst.exists()) or dst.stat().st_size != os.path.getsize(src):
+            shutil.copyfile(src, dst)
+        return str(dst)
+    except Exception:
+        try:
+            import certifi
+            return certifi.where()
+        except Exception:
+            return ""
+
+
+class _CALocalSession(requests.Session):
+    """默认注入本机 CA 捆绑包的 curl_cffi Session。
+
+    所有请求经 request() 统一走本地 CA 副本；显式传入 verify 的调用
+    不受影响（setdefault 不覆盖已存在的键）。
+    """
+
+    def __init__(self, *args, ca_bundle: str = "", **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ca_bundle = ca_bundle
+
+    def request(self, *args, **kwargs):
+        if self._ca_bundle:
+            kwargs.setdefault("verify", self._ca_bundle)
+        return super().request(*args, **kwargs)
 
 
 class JavdbAPI:
@@ -86,7 +129,9 @@ class JavdbAPI:
         """
         self.domain_index = self.normalize_domain_index(domain_index)
         # impersonate: 启用 curl_cffi 的 TLS 指纹伪装，显著降低 Cloudflare 403 概率
-        self.session = requests.Session(impersonate="chrome120")
+        # 本机 CA 捆绑包：打包版在网络盘上运行时 curl 读不到包内 certifi（curl error 77）
+        self._ca_bundle = _prepare_local_ca_bundle()
+        self.session = _CALocalSession(impersonate="chrome120", ca_bundle=self._ca_bundle)
         if proxies:
             self.session.proxies = proxies
         self.session.headers.update(config.HEADERS)
