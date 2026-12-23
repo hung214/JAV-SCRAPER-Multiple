@@ -33,7 +33,7 @@ from helpers.player_helper import FILE_MANAGER_OPEN_LABEL
 from helpers.duplicate_detector import build_organized_code_index
 from helpers.player_helper import play_video, open_local_folder
 from helpers.template_helper import (
-    format_target_path, DEFAULT_RENAME_TEMPLATE, LEGACY_DEFAULT_RENAME_TEMPLATE
+    format_target_path, DEFAULT_RENAME_TEMPLATE, LEGACY_DEFAULT_RENAME_TEMPLATES
 )
 from lib.logger import get_logger
 
@@ -608,10 +608,10 @@ class Controller:
         self.view.path_input.setText(settings.get("output_dir", str(config.OUTPUT_DIR['root'])))
         self.view.path_input.setCursorPosition(0)
         self.view.path_input.blockSignals(False)
-        # 模板迁移：旧版出厂默认 {actor}/{[code]} {title} 视为"从未自定义"，
-        # 自动升级为带人数分类的新默认模板；用户改过的模板一律原样保留
+        # 模板迁移：历代出厂默认模板视为"从未自定义"，自动升级为最新默认模板；
+        # 用户改过的模板一律原样保留
         saved_template = str(settings.get("rename_template", "") or "").strip()
-        if not saved_template or saved_template == LEGACY_DEFAULT_RENAME_TEMPLATE:
+        if not saved_template or saved_template in LEGACY_DEFAULT_RENAME_TEMPLATES:
             saved_template = DEFAULT_RENAME_TEMPLATE
         self.view.tmpl_input.setText(saved_template)
         self.view.chk_download_samples.setChecked(settings.get("download_samples", True))

@@ -161,14 +161,16 @@ def test_format_target_path_long_keys_not_shadowed_by_actor(tmp_path):
 
 
 def test_format_target_path_default_template_classifies_by_count(tmp_path):
-    from helpers.template_helper import DEFAULT_RENAME_TEMPLATE, LEGACY_DEFAULT_RENAME_TEMPLATE
-    assert DEFAULT_RENAME_TEMPLATE.startswith("{actor_class}/")
-    assert LEGACY_DEFAULT_RENAME_TEMPLATE == "{actor}/{[code]} {title}"
+    from helpers.template_helper import DEFAULT_RENAME_TEMPLATE, LEGACY_DEFAULT_RENAME_TEMPLATES
+    assert DEFAULT_RENAME_TEMPLATE.startswith("{actor_class}/{actors}/")
+    assert "{actor}/{[code]} {title}" in LEGACY_DEFAULT_RENAME_TEMPLATES
 
     detail = {"actors": ["A", "B"], "title": "T", "date": ""}
     path = format_target_path("", str(tmp_path), "ABC-1", detail)
     parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
     assert parts[0] == "2人"
+    # 第二层显示全体演员（空格分隔），而非只有第一位
+    assert parts[1] == "A B"
 
 
 # ---------- template_helper: 文件名套用模板 ----------

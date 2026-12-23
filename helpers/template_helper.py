@@ -16,11 +16,15 @@ _WIN_MAX_DIR_LEN = 200
 _MAX_NAME_LEN = 80
 
 # 默认归档模板：首层按演员人数分夹（0人(女優不詳)/1人/2人/3人/...），
-# 多人作品不再只能归到第一位演员名下
-DEFAULT_RENAME_TEMPLATE = "{actor_class}/{actor}/{[code]} {title}"
+# 第二层为全体演员名（空格分隔）——多人作品完整显示每位女优，不再只能归到第一位演员名下
+DEFAULT_RENAME_TEMPLATE = "{actor_class}/{actors}/{[code]} {title}"
 
-# 旧版出厂默认模板：用于识别"从未自定义过模板"的旧设置，升级时自动迁移到新默认值
-LEGACY_DEFAULT_RENAME_TEMPLATE = "{actor}/{[code]} {title}"
+# 旧版出厂默认模板：用于识别"从未自定义过模板"的旧设置，升级时自动迁移到新默认值；
+# 用户改过的模板一律原样保留
+LEGACY_DEFAULT_RENAME_TEMPLATES = (
+    "{actor}/{[code]} {title}",                # v2.3.2 及更早出厂默认
+    "{actor_class}/{actor}/{[code]} {title}",  # v2.4.0 初版出厂默认（仅显示第一主演）
+)
 
 
 def classify_actor_count(count: int) -> str:
