@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QPixmap, QIcon
-from gui.widgets import TaskTableWidget, ClickableDropLabel
+from gui.widgets import TaskTableWidget, ClickableDropLabel, FlowLayout
 from gui.styles import STYLE_SHEET
 from helpers.template_helper import DEFAULT_RENAME_TEMPLATE
 import config
@@ -158,9 +158,9 @@ class MainWindow(QMainWindow):
             ("{year}", "年份"),
             ("{date}", "日期"),
         ]
-        chip_row = QHBoxLayout()
-        chip_row.setSpacing(3)
-        chip_row.setContentsMargins(0, 0, 0, 0)
+        chip_flow = FlowLayout()
+        chip_flow.setSpacing(3)
+        chip_flow.setContentsMargins(0, 0, 0, 0)
         chip_style = (
             "QPushButton {"
             "  background-color: rgba(255,89,36,0.08);"
@@ -183,9 +183,8 @@ class MainWindow(QMainWindow):
             chip_btn.setFixedHeight(22)
             chip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             chip_btn.clicked.connect(lambda _, v=var: self._insert_template_var(v))
-            chip_row.addWidget(chip_btn)
-        chip_row.addStretch()
-        left_layout.addLayout(chip_row)
+            chip_flow.addWidget(chip_btn)
+        left_layout.addLayout(chip_flow)
 
         # 整理首选项
         left_layout.addWidget(QLabel("整理首选项:"))
