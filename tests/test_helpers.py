@@ -192,6 +192,34 @@ def test_format_file_name_cleanup_and_fallback():
     assert len(format_file_name("{title}", "ABC-1", {"title": "x" * 200})) <= 80
 
 
+# ---------- template_helper/nfo: 标题番号前缀去重 ----------
+
+def test_format_target_path_title_code_prefix_dedup(tmp_path):
+    # 标题自带番号前缀且模板另有 {code} 占位符时，去掉标题中的重复番号
+    detail = {"actors": ["A"], "title": "MIRD-261 人妻の浮気", "date": ""}
+    path = format_target_path("{[code]} {title}", str(tmp_path), "MIRD-261", detail)
+    assert os.path.basename(path) == "[MIRD-261] 人妻の浮気"
+
+    # 模板未使用番号占位符时保留标题原样（番号仅经由标题呈现）
+    path2 = format_target_path("{title}", str(tmp_path), "MIRD-261", detail)
+    assert os.path.basename(path2) == "MIRD-261 人妻の浮気"
+
+    # 大小写不敏感；不误伤仅前缀相同的长番号
+    detail3 = {"actors": ["A"], "title": "mird-2610 别部影片", "date": ""}
+    path3 = format_target_path("{[code]} {title}", str(tmp_path), "MIRD-261", detail3)
+    assert os.path.basename(path3) == "[MIRD-261] mird-2610 别部影片"
+
+
+def test_nfo_title_code_prefix_dedup(tmp_path):
+    from lib.nfo_generator import generate_nfo
+    out = str(tmp_path / "t3.nfo")
+    generate_nfo({"code": "MIRD-261", "title": "MIRD-261 人妻の浮気", "date": "",
+                  "studio": "", "tags": [], "actors": [], "plot": ""}, out)
+    content = open(out, encoding="utf-8").read()
+    assert "<title>[MIRD-261] 人妻の浮気</title>" in content
+    assert "<originaltitle>MIRD-261 人妻の浮気</originaltitle>" in content
+
+
 # ---------- nfo_generator ----------
 
 def test_nfo_fields(tmp_path):

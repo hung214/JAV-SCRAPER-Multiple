@@ -1,11 +1,21 @@
+import re
 import xml.etree.ElementTree as ET
 import xml.dom.minidom as minidom
 
 def generate_nfo(data: dict, output_path: str):
     root = ET.Element("movie")
-    
-    # 标题
-    title_val = f"[{data.get('code', '')}] {data.get('title', '')}"
+
+    # 标题：平台标题常自带番号前缀（如 "MIRD-261 人妻の..."），
+    # 与 "[code]" 组合会双番号，这里去掉标题开头的重复番号
+    code_val = str(data.get('code', '')).strip()
+    raw_title = str(data.get('title', '')).strip()
+    if code_val and raw_title:
+        prefix_re = re.compile(r'^' + re.escape(code_val) + r'(?=[\s\-_.：:]|$)', re.IGNORECASE)
+        if prefix_re.match(raw_title):
+            stripped = prefix_re.sub('', raw_title, count=1).strip(" \t-_.").strip()
+            if stripped:
+                raw_title = stripped
+    title_val = f"[{code_val}] {raw_title}".strip()
     ET.SubElement(root, "title").text = title_val
     ET.SubElement(root, "originaltitle").text = data.get("title", "")
     

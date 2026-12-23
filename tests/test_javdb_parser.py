@@ -89,7 +89,8 @@ def test_detail_title_reaches_nfo_and_folder(api, detail_soup, monkeypatch, tmp_
     generate_nfo(detail, str(nfo_path))
     root = ET.parse(nfo_path).getroot()
     assert root.findtext("originaltitle") == expected
-    assert root.findtext("title") == f"[MIDA-583] {expected}"
+    # NFO 标题去掉自带的番号前缀，避免与 [code] 组合成双番号
+    assert root.findtext("title") == "[MIDA-583] 完全なるタイトルテキスト"
 
 
 def test_extract_code_from_copy_button(api, detail_soup):

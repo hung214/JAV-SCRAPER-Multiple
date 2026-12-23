@@ -48,7 +48,7 @@ def clean_path_component(val: str) -> str:
     return val
 
 
-def _template_replacements(code: str, detail: dict) -> dict:
+def _template_replacements(code: str, detail: dict, template: str = "") -> dict:
     """汇总模板变量替换表（值均已清洗为合法路径分量）"""
     # 提取演员（剔除空名字段后统一处理，避免空串干扰人数统计）
     actors = [str(a).strip() for a in (detail.get("actors") or []) if str(a).strip()]
@@ -64,6 +64,19 @@ def _template_replacements(code: str, detail: dict) -> dict:
     # 提取标题与日期
     title = detail.get("title", "").strip()
     date = detail.get("date", "").strip()
+
+    # 平台标题常自带番号前缀（如 "MIRD-261 人妻の..."）；当模板中另有 {code}/{[code]}
+    # 占位符时会渲染成双番号，这里去掉标题开头的重复番号。
+    # 模板未使用番号占位符时保留原样（番号仅经由标题呈现）。
+    code_for_title = clean_path_component(code) or ""
+    if (code_for_title and title
+            and re.search(r'\{[^{}]*code[^{}]*\}', str(template), re.IGNORECASE)):
+        prefix_re = re.compile(
+            r'^' + re.escape(code_for_title) + r'(?=[\s\-_.：:]|$)', re.IGNORECASE)
+        if prefix_re.match(title):
+            stripped = prefix_re.sub('', title, count=1).strip(" \t-_.").strip()
+            if stripped:
+                title = stripped
 
     # 提取年份
     year = "未知年份"
@@ -90,7 +103,7 @@ def _render_template(template: str, code: str, detail: dict) -> str:
     """单趟替换模板中的全部变量，返回渲染后的相对路径字符串（不做分量分割）。
     键按长度降序排列：正则 alternation 取首个命中，短键（actor）排前会截断
     长键（actor_count/actor_class/actors）导致错误替换。"""
-    replacements = _template_replacements(code, detail)
+    replacements = _template_replacements(code, detail, template)
     keys_pattern = re.compile(
         '|'.join(re.escape(k) for k in sorted(replacements, key=len, reverse=True)),
         re.IGNORECASE
