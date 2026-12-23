@@ -64,3 +64,5 @@ icon.icns
 icon.ico
 version_info.txt
 *.zip
+build2/
+dist2/

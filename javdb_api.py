@@ -526,20 +526,32 @@ class JavdbAPI:
         return ""
     
     def _extract_actor_entries(self, soup: BeautifulSoup) -> List[Dict]:
-        """提取演员列表及演员页 ID。"""
+        """提取女优（自动排除 ♂ 男优）列表和演员页 ID。"""
         actor_entries = []
-        
+
         tag_sections = soup.select('.panel-block')
         for section in tag_sections:
             strong_elem = section.select_one('strong')
             if strong_elem and '演員' in strong_elem.get_text():
-                actor_links = section.select('a')
-                for actor_link in actor_links:
-                    actor_name = actor_link.get_text(strip=True)
-                    if not actor_name or actor_name in ['♀', '♂']:
+                # 性别标记（<strong class="symbol female">♀</strong> / ♂）紧跟在演员链接之后，
+                # 属于它前面的那位演员；先全部收集，遇标记修正前一位，最后只保留女优。
+                # 人数分类与归档文件夹不应出现男优名称；未标注性别的视为女优。
+                collected = []
+                for elem in section.select('a, strong.symbol'):
+                    elem_text = elem.get_text(strip=True)
+                    classes = elem.get('class') or []
+                    if elem.name != 'a' or elem_text in ['♀', '♂']:
+                        is_male = '♂' in elem_text or (
+                            'male' in classes and 'female' not in classes)
+                        if collected:
+                            collected[-1] = (collected[-1][0], 'male' if is_male else 'female')
                         continue
 
-                    href = str(actor_link.get('href') or '').strip()
+                    actor_name = elem_text
+                    if not actor_name:
+                        continue
+
+                    href = str(elem.get('href') or '').strip()
                     match = re.search(r'/actors/([^/?#]+)', href)
                     actor_id = match.group(1) if match else ''
                     entry = {
@@ -549,9 +561,11 @@ class JavdbAPI:
                         'actor_name': actor_name,
                         'actor_url': urljoin(self.base_url, href) if href else '',
                     }
-                    actor_entries.append(entry)
+                    collected.append((entry, 'female'))
+
+                actor_entries.extend(entry for entry, gender in collected if gender == 'female')
                 break
-        
+
         return actor_entries
 
     def _extract_actors(self, soup: BeautifulSoup) -> List[str]:

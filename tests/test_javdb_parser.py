@@ -101,6 +101,31 @@ def test_extract_date(api, detail_soup):
     assert api._extract_date(detail_soup) == "2023-05-12"
 
 
+def test_actor_entries_exclude_male_actors(api):
+    """♂ 男优不入演员列表：人数分类与归档文件夹只看女优。"""
+    soup = BeautifulSoup("""
+        <div class="panel-block"><strong>演員:</strong>
+            <span class="value">
+                <a href="/actors/f1">女优A</a><strong class="symbol female">♀</strong>
+                <a href="/actors/m1">男优B</a><strong class="symbol male">♂</strong>
+                <a href="/actors/f2">女优C</a><strong class="symbol female">♀</strong>
+            </span>
+        </div>
+    """, "lxml")
+    entries = api._extract_actor_entries(soup)
+    assert [e["actor_name"] for e in entries] == ["女优A", "女优C"]
+
+
+def test_actor_entries_unmarked_defaults_to_female(api):
+    """未标注性别的演员按女优处理（兼容旧版面）。"""
+    soup = BeautifulSoup("""
+        <div class="panel-block"><strong>演員:</strong>
+            <span class="value"><a href="/actors/u1">无标记女优</a></span>
+        </div>
+    """, "lxml")
+    assert [e["actor_name"] for e in api._extract_actor_entries(soup)] == ["无标记女优"]
+
+
 def test_extract_series(api, detail_soup):
     assert api._extract_series(detail_soup) == "絶頂シリーズ"
 
