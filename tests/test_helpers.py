@@ -115,40 +115,33 @@ def test_format_target_path_traversal_blocked(tmp_path):
 
 def test_classify_actor_count():
     from helpers.template_helper import classify_actor_count
-    assert classify_actor_count(0) == "未知"
-    assert classify_actor_count(1) == "单人"
-    assert classify_actor_count(2) == "双人"
-    assert classify_actor_count(3) == "多人"
-    assert classify_actor_count(10) == "多人"
-    assert classify_actor_count(-1) == "未知"
+    assert classify_actor_count(0) == "0人(女優不詳)"
+    assert classify_actor_count(-1) == "0人(女優不詳)"
+    assert classify_actor_count(1) == "1人"
+    assert classify_actor_count(2) == "2人"
+    assert classify_actor_count(3) == "3人"
+    assert classify_actor_count(10) == "10人"
 
 
-def test_format_target_path_actor_class_single(tmp_path):
-    detail = {"actors": ["七沢みあ"], "title": "T", "date": ""}
-    path = format_target_path("{actor_class}/{actor_count}/{code}", str(tmp_path), "ABC-1", detail)
-    parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
-    assert parts == ["单人", "1", "ABC-1"]
+def test_format_target_path_actor_count_folders(tmp_path):
+    detail1 = {"actors": ["七沢みあ"], "title": "T", "date": ""}
+    p1 = format_target_path("{actor_class}/{actor_count}/{code}", str(tmp_path), "ABC-1", detail1)
+    assert os.path.relpath(p1, str(tmp_path)).split(os.sep) == ["1人", "1", "ABC-1"]
 
-
-def test_format_target_path_actor_class_double_and_multi(tmp_path):
     detail2 = {"actors": ["A", "B"], "title": "T", "date": ""}
-    parts2 = os.path.relpath(
-        format_target_path("{actor_class}/{actor_count}", str(tmp_path), "ABC-1", detail2),
-        str(tmp_path)).split(os.sep)
-    assert parts2 == ["双人", "2"]
+    p2 = format_target_path("{actor_class}/{actor_count}", str(tmp_path), "ABC-1", detail2)
+    assert os.path.relpath(p2, str(tmp_path)).split(os.sep) == ["2人", "2"]
 
     detail3 = {"actors": ["A", "B", "C"], "title": "T", "date": ""}
-    parts3 = os.path.relpath(
-        format_target_path("{actor_class}/{actor_count}", str(tmp_path), "ABC-1", detail3),
-        str(tmp_path)).split(os.sep)
-    assert parts3 == ["多人", "3"]
+    p3 = format_target_path("{actor_class}", str(tmp_path), "ABC-1", detail3)
+    assert os.path.basename(p3) == "3人"
 
 
 def test_format_target_path_actor_class_unknown_without_actors(tmp_path):
     detail = {"actors": [], "title": "T", "date": ""}
     path = format_target_path("{actor_class}/{actors}/{actor_count}", str(tmp_path), "ABC-1", detail)
     parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
-    assert parts == ["未知", "未知演员", "未知"]
+    assert parts == ["0人(女優不詳)", "未知演员", "0"]
 
 
 def test_format_target_path_all_actors_joined(tmp_path):
@@ -162,9 +155,9 @@ def test_format_target_path_all_actors_joined(tmp_path):
 def test_format_target_path_long_keys_not_shadowed_by_actor(tmp_path):
     # actor_count / actor_class / actors 不能被更短的 actor 键误替换
     detail = {"actors": ["A", "B"], "title": "T", "date": ""}
-    path = format_target_path("{actor_count}人/{actor_class}/{actors}", str(tmp_path), "ABC-1", detail)
+    path = format_target_path("{actor_count}號/{actor_class}/{actors}", str(tmp_path), "ABC-1", detail)
     parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
-    assert parts == ["2人", "双人", "A B"]
+    assert parts == ["2號", "2人", "A B"]
 
 
 def test_format_target_path_default_template_classifies_by_count(tmp_path):
@@ -175,7 +168,26 @@ def test_format_target_path_default_template_classifies_by_count(tmp_path):
     detail = {"actors": ["A", "B"], "title": "T", "date": ""}
     path = format_target_path("", str(tmp_path), "ABC-1", detail)
     parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
-    assert parts[0] == "双人"
+    assert parts[0] == "2人"
+
+
+# ---------- template_helper: 文件名套用模板 ----------
+
+def test_format_file_name_uses_last_template_level():
+    from helpers.template_helper import format_file_name
+    detail = {"actors": ["A", "B"], "title": "标/题:x", "date": ""}
+    name = format_file_name("{actor_class}/{actor}/{[code]} {title}", "ABC-1", detail)
+    assert name == "[ABC-1] 标 题 x"
+
+
+def test_format_file_name_cleanup_and_fallback():
+    from helpers.template_helper import format_file_name
+    # 空模板退化为默认模板的最后一级
+    assert format_file_name("", "ABC-1", {"actors": ["A"], "title": "T"}) == "[ABC-1] T"
+    # 字面量模板取最后一级
+    assert format_file_name("收藏/{code}", "ABC-1", {"title": "T"}) == "ABC-1"
+    # 超长标题截断到 80 字符
+    assert len(format_file_name("{title}", "ABC-1", {"title": "x" * 200})) <= 80
 
 
 # ---------- nfo_generator ----------

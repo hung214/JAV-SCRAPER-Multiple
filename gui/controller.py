@@ -568,6 +568,7 @@ class Controller:
         settings = {
             "output_dir": self.view.path_input.text().strip(),
             "rename_template": self.view.tmpl_input.text().strip(),
+            "apply_template_to_filename": self.view.chk_filename_template.isChecked(),
             "download_samples": self.view.chk_download_samples.isChecked(),
             "write_subtitle_tag": self.view.chk_subtitle_tag.isChecked(),
             "custom_proxy": self.view.chk_custom_proxy.isChecked(),
@@ -615,6 +616,7 @@ class Controller:
         self.view.tmpl_input.setText(saved_template)
         self.view.chk_download_samples.setChecked(settings.get("download_samples", True))
         self.view.chk_subtitle_tag.setChecked(settings.get("write_subtitle_tag", True))
+        self.view.chk_filename_template.setChecked(settings.get("apply_template_to_filename", True))
         self.view.chk_custom_proxy.setChecked(settings.get("custom_proxy", False))
         self.view.proxy_input.setText(settings.get("proxy_url", "http://127.0.0.1:10808"))
 
@@ -1027,7 +1029,8 @@ class Controller:
             worker = ScrapeWorker(fp, info["code"], output_dir, "javdb", proxies, only_scrape=False, 
                                  cached_detail=info["detail"], extra_files=info.get("extra_files", []),
                                  rename_template=rename_tmpl, download_samples=download_samples,
-                                 write_subtitle_tag=write_sub_tag, conflict_resolution=conflict_resolution)
+                                 write_subtitle_tag=write_sub_tag, conflict_resolution=conflict_resolution,
+                                 apply_template_to_filename=self.view.chk_filename_template.isChecked())
             self.start_worker(worker)
         self.save_backup()
         self.apply_task_filter()
@@ -1224,7 +1227,8 @@ class Controller:
             worker = ScrapeWorker(fp, info["code"], output_dir, "javdb", proxies, only_scrape=False, 
                                  cached_detail=info["detail"], extra_files=info.get("extra_files", []),
                                  rename_template=rename_tmpl, download_samples=download_samples,
-                                 write_subtitle_tag=write_sub_tag, conflict_resolution=resolution)
+                                 write_subtitle_tag=write_sub_tag, conflict_resolution=resolution,
+                                 apply_template_to_filename=self.view.chk_filename_template.isChecked())
             self.start_worker(worker)
         self.save_backup()
         self.apply_task_filter()

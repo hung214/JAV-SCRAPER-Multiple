@@ -10,7 +10,7 @@ from lib import AdapterFactory
 from lib import detail_cache
 from lib import undo_journal
 from helpers.subtitle_helper import find_matching_subtitles, move_and_rename_subtitles
-from helpers.template_helper import format_target_path, DEFAULT_RENAME_TEMPLATE
+from helpers.template_helper import format_target_path, format_file_name, DEFAULT_RENAME_TEMPLATE
 from lib.logger import get_logger
 
 log = get_logger(__name__)
@@ -42,7 +42,7 @@ class ScrapeWorker(QRunnable):
                  only_scrape: bool = False, cached_detail: dict = None, extra_files: list = None,
                  rename_template: str = DEFAULT_RENAME_TEMPLATE, download_samples: bool = True,
                  write_subtitle_tag: bool = True, conflict_resolution: str = "keep_both",
-                 force_refresh: bool = False):
+                 force_refresh: bool = False, apply_template_to_filename: bool = False):
         super().__init__()
         self.file_path = file_path
         self.code = code
@@ -57,6 +57,7 @@ class ScrapeWorker(QRunnable):
         self.write_subtitle_tag = write_subtitle_tag
         self.conflict_resolution = conflict_resolution
         self.force_refresh = force_refresh
+        self.apply_template_to_filename = apply_template_to_filename
         self.signals = WorkerSignals()
         self.is_cancelled = False
 
@@ -205,6 +206,11 @@ class ScrapeWorker(QRunnable):
                         return
                     self.signals.progress.emit(self.file_path, "正在移动与重命名影片及外挂字幕...")
                     
+                    # 开关开启时，视频文件名也套用模板的最后一级（如 "[ABC-123] 标题.mp4"）；
+                    # 关闭时保持纯番号命名（如 "ABC-123.mp4"）
+                    name_base = (format_file_name(self.rename_template, self.code, detail)
+                                 if self.apply_template_to_filename else self.code)
+
                     for idx, v_path in enumerate(video_files):
                         if self.is_cancelled:
                             self.signals.finished.emit(self.file_path, "cancelled")
@@ -227,7 +233,7 @@ class ScrapeWorker(QRunnable):
                         if not cd_suffix and len(video_files) > 1:
                             cd_suffix = f"-CD{idx+1}"
                             
-                        target_video_name = f"{self.code}{cd_suffix}{ext}"
+                        target_video_name = f"{name_base}{cd_suffix}{ext}"
                         target_video_path = os.path.join(target_folder, target_video_name)
                         
                         # 冲突检验与解决
@@ -241,7 +247,7 @@ class ScrapeWorker(QRunnable):
                                 copy_idx = 1
                                 while True:
                                     copy_tag = "_副本" if copy_idx == 1 else f"_副本{copy_idx}"
-                                    target_video_name = f"{self.code}{cd_suffix}{copy_tag}{ext}"
+                                    target_video_name = f"{name_base}{cd_suffix}{copy_tag}{ext}"
                                     target_video_path = os.path.join(target_folder, target_video_name)
                                     if not os.path.exists(target_video_path):
                                         break

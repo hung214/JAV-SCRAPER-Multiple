@@ -197,6 +197,10 @@ class MainWindow(QMainWindow):
         self.chk_subtitle_tag.setChecked(True)
         left_layout.addWidget(self.chk_subtitle_tag)
 
+        self.chk_filename_template = QCheckBox("视频文件名也套用命名模板 (如 [番号] 标题.mp4)")
+        self.chk_filename_template.setChecked(True)
+        left_layout.addWidget(self.chk_filename_template)
+
         # 所有权展示与免责声明
         self.lbl_copyright = QLabel(
             "<div style='text-align: center; margin-top: 4px; border-top: 1px solid #E5EAF2; padding-top: 4px;'>"
@@ -498,7 +502,7 @@ class MainWindow(QMainWindow):
             "actor": "三上悠亚",
             "actors": "三上悠亚 明里紬",
             "actor_count": "2",
-            "actor_class": "双人",
+            "actor_class": "2人",
             "studio": "S1",
             "code": "SSNI-001",
             "title": "经典作品",
