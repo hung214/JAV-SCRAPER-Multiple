@@ -525,46 +525,70 @@ class JavdbAPI:
                     return date_match.group(1)
         return ""
     
+    def _make_actor_entry(self, actor_link) -> Dict:
+        """由演员链接构造条目（含演员页 ID）。"""
+        href = str(actor_link.get('href') or '').strip()
+        match = re.search(r'/actors/([^/?#]+)', href)
+        actor_id = match.group(1) if match else ''
+        actor_name = actor_link.get_text(strip=True)
+        return {
+            'id': actor_id,
+            'actor_id': actor_id,
+            'name': actor_name,
+            'actor_name': actor_name,
+            'actor_url': urljoin(self.base_url, href) if href else '',
+        }
+
     def _extract_actor_entries(self, soup: BeautifulSoup) -> List[Dict]:
-        """提取女优（自动排除 ♂ 男优）列表和演员页 ID。"""
+        """提取女优（自动排除男优）列表和演员页 ID。
+
+        兼容两种版面：
+        - 新版面：女优链接带 class="actor-female"，男优链接无性别标记 → 只取 actor-female
+        - 旧版面：性别符号（♀/♂）紧跟在名字之后，属于前一位演员 → 修正后只留女优
+        - 两者皆无：无法判断性别，保持旧行为全部保留
+        """
         actor_entries = []
 
         tag_sections = soup.select('.panel-block')
         for section in tag_sections:
             strong_elem = section.select_one('strong')
-            if strong_elem and '演員' in strong_elem.get_text():
-                # 性别标记（<strong class="symbol female">♀</strong> / ♂）紧跟在演员链接之后，
-                # 属于它前面的那位演员；先全部收集，遇标记修正前一位，最后只保留女优。
-                # 人数分类与归档文件夹不应出现男优名称；未标注性别的视为女优。
+            if not (strong_elem and '演員' in strong_elem.get_text()):
+                continue
+
+            raw_links = section.select('a')
+            actor_links = [a for a in raw_links
+                           if a.get_text(strip=True) not in ('', '♀', '♂')]
+            has_gender_class = bool(section.select('a.actor-female, a.actor-male'))
+            has_gender_symbol = bool(section.select('strong.symbol')) or any(
+                a.get_text(strip=True) in ('♀', '♂') for a in raw_links)
+
+            if has_gender_class:
+                # 新版面：只保留明确标为女优的演员（男优无性别标记）
+                for actor_link in actor_links:
+                    classes = actor_link.get('class') or []
+                    if 'actor-female' in classes:
+                        actor_entries.append(self._make_actor_entry(actor_link))
+            elif has_gender_symbol:
+                # 旧版面：符号属于它前面的那位演员；先收集再修正，最后只留女优
                 collected = []
                 for elem in section.select('a, strong.symbol'):
                     elem_text = elem.get_text(strip=True)
                     classes = elem.get('class') or []
-                    if elem.name != 'a' or elem_text in ['♀', '♂']:
+                    if elem.name != 'a' or elem_text in ('♀', '♂'):
                         is_male = '♂' in elem_text or (
                             'male' in classes and 'female' not in classes)
                         if collected:
                             collected[-1] = (collected[-1][0], 'male' if is_male else 'female')
                         continue
-
-                    actor_name = elem_text
-                    if not actor_name:
+                    if not elem_text:
                         continue
-
-                    href = str(elem.get('href') or '').strip()
-                    match = re.search(r'/actors/([^/?#]+)', href)
-                    actor_id = match.group(1) if match else ''
-                    entry = {
-                        'id': actor_id,
-                        'actor_id': actor_id,
-                        'name': actor_name,
-                        'actor_name': actor_name,
-                        'actor_url': urljoin(self.base_url, href) if href else '',
-                    }
-                    collected.append((entry, 'female'))
-
+                    collected.append((self._make_actor_entry(elem), 'female'))
                 actor_entries.extend(entry for entry, gender in collected if gender == 'female')
-                break
+            else:
+                # 无任何性别信息：保持旧行为，全部保留
+                for actor_link in actor_links:
+                    actor_entries.append(self._make_actor_entry(actor_link))
+            break
 
         return actor_entries
 

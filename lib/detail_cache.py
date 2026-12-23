@@ -14,7 +14,8 @@ import config
 CACHE_DIR = config.DATA_DIR / "detail_cache"
 TTL_SECONDS = 7 * 86400  # 7 天：元数据基本不变，磁力/评分允许一周内滞后
 # 解析规则变化后隔离旧缓存，避免继续使用误取的推荐影片标题。
-CACHE_VERSION = 2
+# v3：演员解析改为只认女优（actor-female / ♀），旧缓存含男优名与空演员数据，全部作废。
+CACHE_VERSION = 3
 
 
 def _cache_path(platform: str, code: str):
@@ -47,5 +48,13 @@ def put(platform: str, code: str, detail: dict):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(detail, f, ensure_ascii=False)
         os.replace(tmp, path)
+        # 同番号旧版本缓存立即清除（CACHE_VERSION 升级后旧数据不再可用）
+        try:
+            safe = re.sub(r'[^A-Za-z0-9_-]', '_', f"{platform}_{code.upper()}")
+            for old in CACHE_DIR.glob(f"*_{safe}.json"):
+                if old != path:
+                    old.unlink(missing_ok=True)
+        except Exception:
+            pass
     except Exception:
         pass

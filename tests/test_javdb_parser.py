@@ -116,6 +116,23 @@ def test_actor_entries_exclude_male_actors(api):
     assert [e["actor_name"] for e in entries] == ["女优A", "女优C"]
 
 
+def test_actor_entries_class_mode_keeps_only_female(api):
+    """线上新版面：女优链接带 actor-female，男优无任何标记 → 只保留女优。"""
+    soup = BeautifulSoup("""
+        <div class="panel-block"><strong>演員:</strong>
+            <span class="value">
+                <a class="actor-female" href="/actors/f1">今村由美</a>,
+                <a href="/actors/m1">吉村卓</a>,
+                <a href="/actors/m2">貞松大輔</a>,
+                <a href="/actors/m3">羽田貴史</a>
+            </span>
+        </div>
+    """, "lxml")
+    entries = api._extract_actor_entries(soup)
+    assert [e["actor_name"] for e in entries] == ["今村由美"]
+    assert entries[0]["actor_id"] == "f1"
+
+
 def test_actor_entries_unmarked_defaults_to_female(api):
     """未标注性别的演员按女优处理（兼容旧版面）。"""
     soup = BeautifulSoup("""
