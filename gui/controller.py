@@ -32,7 +32,9 @@ from helpers.subtitle_helper import find_matching_subtitles
 from helpers.player_helper import FILE_MANAGER_OPEN_LABEL
 from helpers.duplicate_detector import build_organized_code_index
 from helpers.player_helper import play_video, open_local_folder
-from helpers.template_helper import format_target_path
+from helpers.template_helper import (
+    format_target_path, DEFAULT_RENAME_TEMPLATE, LEGACY_DEFAULT_RENAME_TEMPLATE
+)
 from lib.logger import get_logger
 
 log = get_logger(__name__)
@@ -605,7 +607,12 @@ class Controller:
         self.view.path_input.setText(settings.get("output_dir", str(config.OUTPUT_DIR['root'])))
         self.view.path_input.setCursorPosition(0)
         self.view.path_input.blockSignals(False)
-        self.view.tmpl_input.setText(settings.get("rename_template", "{actor}/{[code]} {title}"))
+        # 模板迁移：旧版出厂默认 {actor}/{[code]} {title} 视为"从未自定义"，
+        # 自动升级为带人数分类的新默认模板；用户改过的模板一律原样保留
+        saved_template = str(settings.get("rename_template", "") or "").strip()
+        if not saved_template or saved_template == LEGACY_DEFAULT_RENAME_TEMPLATE:
+            saved_template = DEFAULT_RENAME_TEMPLATE
+        self.view.tmpl_input.setText(saved_template)
         self.view.chk_download_samples.setChecked(settings.get("download_samples", True))
         self.view.chk_subtitle_tag.setChecked(settings.get("write_subtitle_tag", True))
         self.view.chk_custom_proxy.setChecked(settings.get("custom_proxy", False))

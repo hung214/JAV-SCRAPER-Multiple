@@ -12,9 +12,26 @@ _WIN_RESERVED = {
 # Windows 经典 MAX_PATH 为 260；留出文件名（如 ABC-123-CD1.mp4 / extrafanart/fanart10.jpg）的余量
 _WIN_MAX_DIR_LEN = 200
 
+# 默认归档模板：首层按演员人数分类（单人/双人/多人），避免多人作品只能归到第一位演员名下
+DEFAULT_RENAME_TEMPLATE = "{actor_class}/{actor}/{[code]} {title}"
+
+# 旧版出厂默认模板：用于识别"从未自定义过模板"的旧设置，升级时自动迁移到新默认值
+LEGACY_DEFAULT_RENAME_TEMPLATE = "{actor}/{[code]} {title}"
+
+
+def classify_actor_count(count: int) -> str:
+    """按演员人数映射分类标签：1→单人，2→双人，3+→多人，0/未知→未知"""
+    if count <= 0:
+        return "未知"
+    if count == 1:
+        return "单人"
+    if count == 2:
+        return "双人"
+    return "多人"
+
 
 def clean_path_component(val: str) -> str:
-    """
+    r"""
     把一个路径分量清洗成三大平台都合法的目录名：
     - 替换 \ / : * ? " < > | 与控制字符（Windows 全部非法，POSIX 至少 / 非法）
     - 去掉首尾空白与结尾的 . （Windows 会静默截掉结尾的点/空格，导致路径不一致）
@@ -31,6 +48,9 @@ def format_target_path(template: str, output_dir: str, code: str, detail: dict) 
     根据用户定义的分级命名模板，格式化出归档文件夹的目标物理绝对路径。
     模板支持变量：
       - {actor}: 影片第一主演。若无，退化为 "未知演员"
+      - {actors}: 全体演员（以空格连接，多人作品可完整显示）。若无，退化为 "未知演员"
+      - {actor_count}: 演员人数（纯数字，如 1/2/3）。若无，退化为 "未知"
+      - {actor_class}: 演员人数分类标签（单人/双人/多人）。若无，退化为 "未知"
       - {studio}: 片商（依次取 series, maker, publisher, producer）。若无，退化为 "未知片商"
       - {code}: 影片清洗后的番号
       - {title}: 影片的原始中文标题
@@ -38,11 +58,14 @@ def format_target_path(template: str, output_dir: str, code: str, detail: dict) 
       - {date}: 影片发行日期（格式 YYYY-MM-DD）
     """
     if not template:
-        template = "{actor}/{[code]} {title}"
-        
-    # 提取演员
-    actors = detail.get("actors", [])
-    actor = actors[0].strip() if actors else "未知演员"
+        template = DEFAULT_RENAME_TEMPLATE
+
+    # 提取演员（剔除空名字段后统一处理，避免空串干扰人数统计）
+    actors = [str(a).strip() for a in (detail.get("actors") or []) if str(a).strip()]
+    actor = actors[0] if actors else "未知演员"
+    actors_all = " ".join(actors) if actors else "未知演员"
+    actor_count = str(len(actors)) if actors else "未知"
+    actor_class = classify_actor_count(len(actors))
     
     # 提取片商
     studio = detail.get("series", "") or detail.get("maker", "") or detail.get("publisher", "") or detail.get("producer", "") or "未知片商"
@@ -69,16 +92,24 @@ def format_target_path(template: str, output_dir: str, code: str, detail: dict) 
     # 执行模板变量替换 (忽略大小写，且支持花括号内的修饰符如 {[code]})
     replacements = {
         "actor": actor_clean,
+        "actors": clean_path_component(actors_all) or "未知演员",
+        "actor_count": clean_path_component(actor_count) or "未知",
+        "actor_class": clean_path_component(actor_class) or "未知",
         "studio": studio_clean,
         "code": code_clean,
         "title": title_clean,
         "year": year_clean,
         "date": date_clean
     }
-    
+
     # 单趟替换全部命中的变量：逐 key 替换会在替换第一个后直接返回，
-    # {code title} 这类组合占位符只换一半；单趟 alternation 也不会扫到已替换的值
-    keys_pattern = re.compile('|'.join(re.escape(k) for k in replacements), re.IGNORECASE)
+    # {code title} 这类组合占位符只换一半；单趟 alternation 也不会扫到已替换的值。
+    # 键按长度降序排列：正则 alternation 取首个命中，短键（actor）排前会截断
+    # 长键（actor_count/actor_class/actors）导致错误替换
+    keys_pattern = re.compile(
+        '|'.join(re.escape(k) for k in sorted(replacements, key=len, reverse=True)),
+        re.IGNORECASE
+    )
 
     def replace_placeholder(match):
         inner = match.group(1)

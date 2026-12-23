@@ -111,6 +111,73 @@ def test_format_target_path_traversal_blocked(tmp_path):
     assert path.startswith(str(tmp_path))
 
 
+# ---------- template_helper: 演员人数分类 ----------
+
+def test_classify_actor_count():
+    from helpers.template_helper import classify_actor_count
+    assert classify_actor_count(0) == "未知"
+    assert classify_actor_count(1) == "单人"
+    assert classify_actor_count(2) == "双人"
+    assert classify_actor_count(3) == "多人"
+    assert classify_actor_count(10) == "多人"
+    assert classify_actor_count(-1) == "未知"
+
+
+def test_format_target_path_actor_class_single(tmp_path):
+    detail = {"actors": ["七沢みあ"], "title": "T", "date": ""}
+    path = format_target_path("{actor_class}/{actor_count}/{code}", str(tmp_path), "ABC-1", detail)
+    parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
+    assert parts == ["单人", "1", "ABC-1"]
+
+
+def test_format_target_path_actor_class_double_and_multi(tmp_path):
+    detail2 = {"actors": ["A", "B"], "title": "T", "date": ""}
+    parts2 = os.path.relpath(
+        format_target_path("{actor_class}/{actor_count}", str(tmp_path), "ABC-1", detail2),
+        str(tmp_path)).split(os.sep)
+    assert parts2 == ["双人", "2"]
+
+    detail3 = {"actors": ["A", "B", "C"], "title": "T", "date": ""}
+    parts3 = os.path.relpath(
+        format_target_path("{actor_class}/{actor_count}", str(tmp_path), "ABC-1", detail3),
+        str(tmp_path)).split(os.sep)
+    assert parts3 == ["多人", "3"]
+
+
+def test_format_target_path_actor_class_unknown_without_actors(tmp_path):
+    detail = {"actors": [], "title": "T", "date": ""}
+    path = format_target_path("{actor_class}/{actors}/{actor_count}", str(tmp_path), "ABC-1", detail)
+    parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
+    assert parts == ["未知", "未知演员", "未知"]
+
+
+def test_format_target_path_all_actors_joined(tmp_path):
+    detail = {"actors": ["三上悠亚", " 明里紬 ", ""], "title": "T", "date": ""}
+    path = format_target_path("{actors}/{code}", str(tmp_path), "ABC-1", detail)
+    parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
+    # 空名字段剔除、首尾空白清理，多人作品完整显示全体演员
+    assert parts[0] == "三上悠亚 明里紬"
+
+
+def test_format_target_path_long_keys_not_shadowed_by_actor(tmp_path):
+    # actor_count / actor_class / actors 不能被更短的 actor 键误替换
+    detail = {"actors": ["A", "B"], "title": "T", "date": ""}
+    path = format_target_path("{actor_count}人/{actor_class}/{actors}", str(tmp_path), "ABC-1", detail)
+    parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
+    assert parts == ["2人", "双人", "A B"]
+
+
+def test_format_target_path_default_template_classifies_by_count(tmp_path):
+    from helpers.template_helper import DEFAULT_RENAME_TEMPLATE, LEGACY_DEFAULT_RENAME_TEMPLATE
+    assert DEFAULT_RENAME_TEMPLATE.startswith("{actor_class}/")
+    assert LEGACY_DEFAULT_RENAME_TEMPLATE == "{actor}/{[code]} {title}"
+
+    detail = {"actors": ["A", "B"], "title": "T", "date": ""}
+    path = format_target_path("", str(tmp_path), "ABC-1", detail)
+    parts = os.path.relpath(path, str(tmp_path)).split(os.sep)
+    assert parts[0] == "双人"
+
+
 # ---------- nfo_generator ----------
 
 def test_nfo_fields(tmp_path):

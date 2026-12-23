@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QPixmap, QIcon
 from gui.widgets import TaskTableWidget, ClickableDropLabel
 from gui.styles import STYLE_SHEET
+from helpers.template_helper import DEFAULT_RENAME_TEMPLATE
 import config
 
 class MainWindow(QMainWindow):
@@ -135,7 +136,7 @@ class MainWindow(QMainWindow):
 
         # 高级命名模板
         left_layout.addWidget(QLabel("归档命名模板:"))
-        self.tmpl_input = QLineEdit("{actor}/{[code]} {title}")
+        self.tmpl_input = QLineEdit(DEFAULT_RENAME_TEMPLATE)
         self.tmpl_input.setObjectName("TemplateInput")
         left_layout.addWidget(self.tmpl_input)
 
@@ -148,6 +149,9 @@ class MainWindow(QMainWindow):
         # 变量芯片（点击自动插入光标处）
         chip_vars = [
             ("{actor}", "主演"),
+            ("{actors}", "全演员"),
+            ("{actor_class}", "人数分类"),
+            ("{actor_count}", "人数"),
             ("{studio}", "片商"),
             ("{code}", "番号"),
             ("{title}", "标题"),
@@ -492,21 +496,25 @@ class MainWindow(QMainWindow):
         tmpl = self.tmpl_input.text()
         sample_data = {
             "actor": "三上悠亚",
+            "actors": "三上悠亚 明里紬",
+            "actor_count": "2",
+            "actor_class": "双人",
             "studio": "S1",
             "code": "SSNI-001",
             "title": "经典作品",
             "year": "2023",
             "date": "2023-01-01"
         }
-        
+
         def replace_placeholder(match):
             inner = match.group(1)
-            for k, v in sample_data.items():
+            # 键按长度降序匹配，避免短键（actor）截断长键（actor_count/actors/actor_class）
+            for k, v in sorted(sample_data.items(), key=lambda kv: len(kv[0]), reverse=True):
                 pattern = re.compile(re.escape(k), re.IGNORECASE)
                 if pattern.search(inner):
                     return pattern.sub(v, inner)
             return match.group(0)
-            
+
         preview = re.sub(r'\{([^{}]+)\}', replace_placeholder, tmpl)
         self.lbl_tmpl_example.setText(f"预览: {preview}")
 
