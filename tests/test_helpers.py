@@ -220,6 +220,18 @@ def test_nfo_title_code_prefix_dedup(tmp_path):
     assert "<originaltitle>MIRD-261 人妻の浮気</originaltitle>" in content
 
 
+# ---------- jable_helper: 标签合并 ----------
+
+def test_merge_tags_dedup_and_order():
+    from lib.jable_helper import merge_tags
+    # 保留既有顺序、附加新标签、去重、剔除空值
+    assert merge_tags(["單體作品", "中出"], ["中出", "白虎", "", "熟女"]) == \
+        ["單體作品", "中出", "白虎", "熟女"]
+    # 空输入安全
+    assert merge_tags([], ["中出"]) == ["中出"]
+    assert merge_tags(None, None) == []
+
+
 # ---------- nfo_generator ----------
 
 def test_nfo_fields(tmp_path):

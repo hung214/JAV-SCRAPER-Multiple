@@ -11,6 +11,7 @@ from lib import detail_cache
 from lib import undo_journal
 from helpers.subtitle_helper import find_matching_subtitles, move_and_rename_subtitles
 from helpers.template_helper import format_target_path, format_file_name, DEFAULT_RENAME_TEMPLATE
+from lib.jable_helper import fetch_jable_tags, merge_tags
 from lib.logger import get_logger
 
 log = get_logger(__name__)
@@ -42,7 +43,8 @@ class ScrapeWorker(QRunnable):
                  only_scrape: bool = False, cached_detail: dict = None, extra_files: list = None,
                  rename_template: str = DEFAULT_RENAME_TEMPLATE, download_samples: bool = True,
                  write_subtitle_tag: bool = True, conflict_resolution: str = "keep_both",
-                 force_refresh: bool = False, apply_template_to_filename: bool = False):
+                 force_refresh: bool = False, apply_template_to_filename: bool = False,
+                 merge_jable_tags: bool = True):
         super().__init__()
         self.file_path = file_path
         self.code = code
@@ -58,6 +60,7 @@ class ScrapeWorker(QRunnable):
         self.conflict_resolution = conflict_resolution
         self.force_refresh = force_refresh
         self.apply_template_to_filename = apply_template_to_filename
+        self.merge_jable_tags = merge_jable_tags
         self.signals = WorkerSignals()
         self.is_cancelled = False
 
@@ -168,6 +171,17 @@ class ScrapeWorker(QRunnable):
 
                 if not self.file_path.startswith("__virtual__:"):
                     detail["magnets"] = []
+
+                # 合并 JABLE 标签（中出/白虎 等动作标签）：JAVDB 为主、JABLE 去重附加。
+                # 成功后随 detail 一起进缓存（jable_merged 标记避免重复出网）
+                if self.merge_jable_tags and not detail.get("jable_merged"):
+                    try:
+                        jable_tags = fetch_jable_tags(self.code, proxies=self.proxies)
+                        if jable_tags:
+                            detail["tags"] = merge_tags(detail.get("tags", []), jable_tags)
+                    except Exception as jable_err:
+                        log.debug(f"[JABLE] 合并标签失败 {self.code}: {jable_err}")
+                    detail["jable_merged"] = True
 
                 self.signals.preview_loaded.emit(self.file_path, detail)
 

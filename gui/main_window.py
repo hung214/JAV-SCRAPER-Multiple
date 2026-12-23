@@ -200,6 +200,10 @@ class MainWindow(QMainWindow):
         self.chk_filename_template.setChecked(True)
         left_layout.addWidget(self.chk_filename_template)
 
+        self.chk_jable_tags = QCheckBox("合并 JABLE 标签 (中出/白虎 等动作标签)")
+        self.chk_jable_tags.setChecked(True)
+        left_layout.addWidget(self.chk_jable_tags)
+
         # 所有权展示与免责声明
         self.lbl_copyright = QLabel(
             "<div style='text-align: center; margin-top: 4px; border-top: 1px solid #E5EAF2; padding-top: 4px;'>"

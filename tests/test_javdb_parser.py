@@ -93,6 +93,14 @@ def test_detail_title_reaches_nfo_and_folder(api, detail_soup, monkeypatch, tmp_
     assert root.findtext("title") == "[MIDA-583] 完全なるタイトルテキスト"
 
 
+def test_detail_cover_prefers_poster_over_samples(api, detail_soup, monkeypatch):
+    """封面应取 img.video-cover（covers 路径的直式海报），而非第一张剧照（samples）。"""
+    monkeypatch.setattr(api, "get", lambda path: SimpleNamespace(
+        text=str(detail_soup), url="https://javdb.com/v/YwG8Ve"))
+    detail = api.get_video_detail("YwG8Ve")
+    assert detail["cover_url"] == "https://c0.jdbstatic.com/covers/xe/XeYVAb.jpg"
+
+
 def test_extract_code_from_copy_button(api, detail_soup):
     assert api._extract_code(detail_soup) == "MIDA-583"
 
