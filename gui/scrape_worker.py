@@ -31,6 +31,51 @@ def _get_thread_adapter(platform_name: str, proxies: dict = None):
         cache[key] = AdapterFactory.create_adapter(platform_name, proxies=proxies)
     return cache[key]
 
+
+def build_dmm_cover_candidates(code: str) -> list:
+    """由番号构造 DMM 官方封面 (pl.jpg) 候选 URL（DMM 常见 ID 规则）。
+
+    SDNM-523 → 1sdnm00523 / h_086sdnm00523；非标准番号（FC2 等）返回空。
+    """
+    m = re.match(r'^([A-Za-z]+)[-_ ]?(\d+)$', str(code or '').strip())
+    if not m:
+        return []
+    label = m.group(1).lower()
+    num = int(m.group(2))
+    ids = [f"1{label}{num:05d}", f"h_086{label}{num:05d}"]
+    return [f"https://pics.dmm.co.jp/digital/video/{i}/{i}pl.jpg" for i in ids]
+
+
+def fix_landscape_cover(detail: dict, code: str, proxies: dict = None) -> bool:
+    """JAVDB 横式封面常是剧照，改用 DMM 官方海报（pl.jpg）。
+
+    直式封面（正常番号海报）保持不变；已指向 DMM 的不再处理；
+    找不到 DMM 封面时保留原封面。失败静默，返回是否已替换。
+    """
+    cover = str(detail.get("cover_url") or "")
+    if not cover or "pics.dmm.co.jp" in cover:
+        return False
+    try:
+        from io import BytesIO
+        from PIL import Image
+        r = requests.get(cover, timeout=10, proxies=proxies)
+        img = Image.open(BytesIO(r.content))
+        if img.width <= img.height:
+            return False  # 直式，可信
+        for cand in build_dmm_cover_candidates(code):
+            try:
+                r2 = requests.get(cand, timeout=10, proxies=proxies)
+                ct = str(r2.headers.get("content-type", ""))
+                if r2.status_code == 200 and ct.startswith("image"):
+                    Image.open(BytesIO(r2.content)).verify()
+                    detail["cover_url"] = cand
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
 class WorkerSignals(QObject):
     started = Signal(str)           # filepath
     preview_loaded = Signal(str, dict)  # filepath, video_detail
@@ -171,6 +216,13 @@ class ScrapeWorker(QRunnable):
 
                 if not self.file_path.startswith("__virtual__:"):
                     detail["magnets"] = []
+
+                # JAVDB 横式封面常是剧照，尝试改用 DMM 官方海报（直式封面不受影响）
+                try:
+                    if fix_landscape_cover(detail, self.code, self.proxies):
+                        detail_cache.put("javdb", self.code, detail)
+                except Exception as cover_err:
+                    log.debug(f"[COVER] 封面修正失败 {self.code}: {cover_err}")
 
                 # 合并 JABLE 标签（中出/白虎 等动作标签）：JAVDB 为主、JABLE 去重附加。
                 # 成功后随 detail 一起进缓存（jable_merged 标记避免重复出网）

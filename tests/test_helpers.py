@@ -232,6 +232,18 @@ def test_merge_tags_dedup_and_order():
     assert merge_tags(None, None) == []
 
 
+# ---------- scrape_worker: DMM 封面候选 ----------
+
+def test_build_dmm_cover_candidates():
+    from gui.scrape_worker import build_dmm_cover_candidates
+    cands = build_dmm_cover_candidates("SDNM-523")
+    assert "https://pics.dmm.co.jp/digital/video/1sdnm00523/1sdnm00523pl.jpg" in cands
+    assert "https://pics.dmm.co.jp/digital/video/h_086sdnm00523/h_086sdnm00523pl.jpg" in cands
+    # 非标准番号不给候选
+    assert build_dmm_cover_candidates("") == []
+    assert build_dmm_cover_candidates("FC2-PPV-1234567") == []
+
+
 # ---------- nfo_generator ----------
 
 def test_nfo_fields(tmp_path):
