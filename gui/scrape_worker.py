@@ -169,6 +169,10 @@ class ScrapeWorker(QRunnable):
                     # 用户明确要求重新刮削时（force_refresh）跳过缓存
                     if not self.force_refresh:
                         detail = detail_cache.get("javdb", self.code)
+                        if not detail:
+                            # 降级来源单独缓存：JAVDB 短暂故障不会让 JAV321 结果
+                            # 长期占用 javdb 键位（曾导致空演员旧数据反复命中）
+                            detail = detail_cache.get("jav321", self.code)
                         if detail:
                             self.signals.progress.emit(self.file_path, "命中本地刮削缓存...")
 
@@ -196,7 +200,9 @@ class ScrapeWorker(QRunnable):
                             adapter_fallback = _get_thread_adapter("jav321", self.proxies)
                             detail = adapter_fallback.get_video_by_code(self.code)
                             if detail:
-                                detail_cache.put("javdb", self.code, detail)
+                                # 演员为空通常是 JAV321 页面解析失败，不写入缓存以便下次重试
+                                if detail.get("actors"):
+                                    detail_cache.put("jav321", self.code, detail)
                                 self.signals.progress.emit(self.file_path, "成功从 JAV321 平台获取到刮削数据。")
                         except Exception as fallback_err:
                             last_error = fallback_err

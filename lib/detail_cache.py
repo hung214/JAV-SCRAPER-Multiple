@@ -16,7 +16,8 @@ TTL_SECONDS = 7 * 86400  # 7 天：元数据基本不变，磁力/评分允许�
 # 解析规则变化后隔离旧缓存，避免继续使用误取的推荐影片标题。
 # v3：演员解析改为只认女优（actor-female / ♀），旧缓存含男优名与空演员数据，全部作废。
 # v4：修复打包版在网络盘上 curl 无法读取 CAfile（curl error 77）导致的失败降级缓存。
-CACHE_VERSION = 4
+# v5：JAV321 降级结果改存 jav321 键位，作废曾写入 javdb 键位的空演员/降级数据。
+CACHE_VERSION = 5
 
 
 def _cache_path(platform: str, code: str):

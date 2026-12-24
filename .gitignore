@@ -66,3 +66,4 @@ version_info.txt
 *.zip
 build2/
 dist2/
+dist001/
