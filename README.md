@@ -60,8 +60,8 @@
 * **特點**：適合開發者與進階使用者，方便隨時進行二次重構和功能擴展。
 
 ### 2. macOS 獨立執行版 (免安裝 DMG)
-* **適用平台**：Apple Silicon / Intel macOS 12+
-* **取得方式**：到 [Releases](https://github.com/hung214/JAV-SCRAPER-Multiple/releases) 下載對應晶片的 DMG：Apple Silicon 選 `_macOS_arm64.dmg`，Intel 選 `_macOS_x86_64.dmg`。雙擊開啟後拖入「應用程式」資料夾即可使用。
+* **適用平台**：Apple Silicon（M 系列）macOS 12+
+* **取得方式**：到 [Releases](https://github.com/hung214/JAV-SCRAPER-Multiple/releases) 下載 `_macOS_arm64.dmg`。雙擊開啟後拖入「應用程式」資料夾即可使用。
 * **特點**：**無需設定 Python 環境，零依賴，雙擊即用**。已在打包中設定了 CFBundle 描述資訊，完美適配 macOS 隱私權管理（支援文件、下載、桌面、網路共享卷/NAS 和行動硬碟的實體存取）。
 
 ### 3. Windows 獨立執行版 (.exe，免安裝綠色版)
@@ -136,10 +136,9 @@ JAVDB 的**搜尋功能需要登入**：未登入時，搜尋請求會被導向�
 |---|---|
 | `JAV_SCRAPER_v<版本>_windows_x64.zip` | windows-latest |
 | `JAV_SCRAPER_v<版本>_macOS_arm64.dmg`（Apple Silicon） | macos-15 |
-| `JAV_SCRAPER_v<版本>_macOS_x86_64.dmg`（Intel） | macos-15-intel |
 
 每個平台都會先跑單元測試，再打包並冒煙啟動一次。觸發方式：
-* **發布版**：修改 `config.py` 裡的 `APP_VERSION` 後推送 tag，三個包全部成功後自動建立 Release 並附上：
+* **發布版**：修改 `config.py` 裡的 `APP_VERSION` 後推送 tag，兩個包全部成功後自動建立 Release 並附上：
   ```bash
   git tag v2.4.0 && git push origin v2.4.0
   ```

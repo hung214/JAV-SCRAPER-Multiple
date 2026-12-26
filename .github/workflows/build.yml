@@ -2,7 +2,7 @@ name: Build
 
 # 触发方式：
 #   1. 手动：Actions 页面 → Build → Run workflow（产物在本次运行的 Artifacts 里）
-#   2. 打 tag：git tag v2.3.2 && git push origin v2.3.2 → 三个平台包全部构建完成后统一创建 GitHub Release
+#   2. 打 tag：git tag v2.3.2 && git push origin v2.3.2 → 两平台包（Windows + macOS arm64）全部构建完成后统一创建 GitHub Release
 #   3. Pull Request：合并前先在 Windows / macOS 上验证测试与打包
 on:
   workflow_dispatch:
@@ -86,9 +86,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-15          # Apple Silicon
-          - arch: x86_64
-            runner: macos-15-intel    # Intel
+            runner: macos-15          # Apple Silicon（M 系列；已不再產出 Intel x86_64 包）
     runs-on: ${{ matrix.runner }}
     env:
       DMG: JAV_SCRAPER_v${{ needs.version.outputs.version }}_macOS_${{ matrix.arch }}.dmg
@@ -136,7 +134,7 @@ jobs:
           path: dist/${{ env.DMG }}
           if-no-files-found: error
 
-  # 只有三个包全部成功才发布，避免出现"只有一半平台"的 Release
+  # 只有兩個包（Windows + macOS arm64）全部成功才发布，避免出现"只有一半平台"的 Release
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [version, windows, macos]
