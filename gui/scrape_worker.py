@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,7 @@ from lib import detail_cache
 from lib import undo_journal
 from helpers.subtitle_helper import find_matching_subtitles, move_and_rename_subtitles
 from helpers.template_helper import format_target_path, format_file_name, DEFAULT_RENAME_TEMPLATE
-from lib.jable_helper import fetch_jable_tags, merge_tags
+from lib.jable_helper import fetch_jable_page_data, merge_tags
 from lib.logger import get_logger
 
 log = get_logger(__name__)
@@ -35,46 +36,161 @@ def _get_thread_adapter(platform_name: str, proxies: dict = None):
 def build_dmm_cover_candidates(code: str) -> list:
     """由番号构造 DMM 官方封面 (pl.jpg) 候选 URL（DMM 常见 ID 规则）。
 
-    SDNM-523 → 1sdnm00523 / h_086sdnm00523；非标准番号（FC2 等）返回空。
+    SDNM-523 → sdnm00523 / 1sdnm00523 / h_086sdnm00523 × digital/video、
+    mono/movie、digital/amateur 等路径；非标准番号（FC2 等）返回空。
+    早期只试 1前缀+digital/video，漏掉 kawd00898 这类无前缀旧片 ID，
+    导致 KAWD-898 等一直回退到 JAVDB 横式书衣摊开图。
     """
     m = re.match(r'^([A-Za-z]+)[-_ ]?(\d+)$', str(code or '').strip())
     if not m:
         return []
     label = m.group(1).lower()
     num = int(m.group(2))
-    ids = [f"1{label}{num:05d}", f"h_086{label}{num:05d}"]
-    return [f"https://pics.dmm.co.jp/digital/video/{i}/{i}pl.jpg" for i in ids]
+    ids = [f"{label}{num:05d}", f"1{label}{num:05d}", f"h_086{label}{num:05d}"]
+    cands = [f"https://pics.dmm.co.jp/digital/video/{i}/{i}pl.jpg" for i in ids]
+    cands += [f"https://pics.dmm.co.jp/mono/movie/{i}/{i}pl.jpg" for i in ids[:2]]
+    cands.append(f"https://pics.dmm.co.jp/mono/movie/adult/{ids[0]}/{ids[0]}pl.jpg")
+    cands += [f"https://pics.dmm.co.jp/digital/amateur/{i}/{i}pl.jpg" for i in ids[:2]]
+    return cands
+
+
+# DMM 对「不存在的图片」一律回 HTTP 200 的灰色占位图（不回 404），曾导致
+# DMM 查无此片的番号（如 ABF-242）把占位图当成官方海报替换掉 JAVDB 真封面。
+# 已知占位图 SHA-256 先行比对；若 DMM 日后更换占位图，
+# _is_dmm_placeholder 会再以假 ID 现场取回占位图逐字节比对兜底。
+_DMM_PLACEHOLDER_SHA256 = "ecb1841dd147c6b7e0b092ea390a17ebee3ab0965f5e88a610965769214f5a75"
+_DMM_FAKE_ID = "1zzzzzzzz"  # 永不存在的 DMM 产品 ID，用于现场取回占位图
+_dmm_placeholder_cache: dict = {}
+
+
+def _dmm_placeholder_bytes(proxies: dict = None):
+    """取一次 DMM 查无图片时返回的占位图字节（按代理配置缓存）。"""
+    key = json.dumps(proxies or {}, sort_keys=True, default=str)
+    if key not in _dmm_placeholder_cache:
+        url = f"https://pics.dmm.co.jp/digital/video/{_DMM_FAKE_ID}/{_DMM_FAKE_ID}pl.jpg"
+        try:
+            r = requests.get(url, timeout=10, proxies=proxies)
+            _dmm_placeholder_cache[key] = r.content if r.status_code == 200 else None
+        except Exception:
+            _dmm_placeholder_cache[key] = None
+    return _dmm_placeholder_cache[key]
+
+
+def _is_dmm_placeholder(content: bytes, proxies: dict = None) -> bool:
+    """判断 DMM 返回的图片字节是否为「查无图片」占位图。"""
+    if hashlib.sha256(content).hexdigest() == _DMM_PLACEHOLDER_SHA256:
+        return True
+    ref = _dmm_placeholder_bytes(proxies)
+    return bool(ref) and content == ref
+
+
+# 舊版快取曾把第一張劇照 /samples/{dir}/{id}_l_0.jpg 當封面存檔。
+# JavDB 的 URL 規則固定，同一影片的真封面就是 /covers/{dir}/{id}.jpg。
+_SAMPLES_COVER_RE = re.compile(
+    r'^https?://c\d+\.jdbstatic\.com/samples/'
+    r'(?P<d>[0-9a-zA-Z]+)/(?P<v>[0-9a-zA-Z]+)_l_0\.jpg$'
+)
+
+
+def _upgrade_samples_cover(detail: dict, proxies: dict = None) -> bool:
+    """把舊快取遺留的 /samples/ 劇照封面升級成 /covers/ 真封面。
+
+    下載驗證通過才替換；covers 不存在（404 等）時保持原樣，交給後續 DMM 邏輯。
+    """
+    m = _SAMPLES_COVER_RE.match(str(detail.get("cover_url") or ""))
+    if not m:
+        return False
+    upgraded = f"https://c0.jdbstatic.com/covers/{m.group('d')}/{m.group('v')}.jpg"
+    try:
+        from io import BytesIO
+        from PIL import Image
+        r = requests.get(upgraded, timeout=10, proxies=proxies)
+        ct = str(r.headers.get("content-type", ""))
+        if r.status_code == 200 and ct.startswith("image"):
+            Image.open(BytesIO(r.content)).verify()
+            detail["cover_url"] = upgraded
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def fix_landscape_cover(detail: dict, code: str, proxies: dict = None) -> bool:
-    """JAVDB 横式封面常是剧照，改用 DMM 官方海报（pl.jpg）。
+    """海報一律優先直式（DMM 官方 pl.jpg），橫式書衣攤開圖只是退路。
 
+    舊快取把 /samples/ 劇照當封面的，先升級成 /covers/ 真封面；
     直式封面（正常番号海报）保持不变；已指向 DMM 的不再处理；
-    找不到 DMM 封面时保留原封面。失败静默，返回是否已替换。
+    橫式封面則依序嘗試 DMM 候选，且只接受「直式」真海报——
+    DMM 若也回橫式圖（多半同樣是書衣攤開照）或命中「查无图片」占位图
+    （部分作品 DMM 查无此片，如 ABF-242）都視為無效，保留原橫式封面。
+    失败静默，返回是否已替换/升级。
     """
     cover = str(detail.get("cover_url") or "")
     if not cover or "pics.dmm.co.jp" in cover:
         return False
+    changed = _upgrade_samples_cover(detail, proxies)
+    cover = str(detail.get("cover_url") or "")
     try:
         from io import BytesIO
         from PIL import Image
         r = requests.get(cover, timeout=10, proxies=proxies)
         img = Image.open(BytesIO(r.content))
         if img.width <= img.height:
-            return False  # 直式，可信
+            return changed  # 直式，可信
         for cand in build_dmm_cover_candidates(code):
             try:
                 r2 = requests.get(cand, timeout=10, proxies=proxies)
                 ct = str(r2.headers.get("content-type", ""))
                 if r2.status_code == 200 and ct.startswith("image"):
-                    Image.open(BytesIO(r2.content)).verify()
+                    if _is_dmm_placeholder(r2.content, proxies):
+                        continue  # DMM 占位图不是真海报
+                    img2 = Image.open(BytesIO(r2.content))
+                    w, h = img2.size
+                    img2.verify()
+                    if h <= w:
+                        continue  # DMM 也是橫式圖，不是直式海報，继续找
+                    if min(w, h) < 300:
+                        continue  # mono 路径的 90×122 缩略占位图不是海报
                     detail["cover_url"] = cand
                     return True
             except Exception:
                 continue
     except Exception:
-        pass
-    return False
+        return changed
+    return changed
+
+
+# DVD 透明殼內頁攤開版式固定：[背面 135mm | 書脊 14mm | 正面 135mm]，全寬 284mm。
+# 故正面寬 = 全寬 × 135/284 ≈ 0.475（800×538 實測約 378~380×538）。
+# 正面固定在右半（AMBI-166 實測：用 DMM ps.jpg 模板比對左右，兩邊 MSE 都破萬，
+# 雜訊選到背面那半；用戶也確認右邊才是正面），故一律裁右半、不做任何模板判斷。
+_FRONT_SIDE_FRAC = 135 / 284
+
+
+def build_portrait_poster_from_landscape(spread_bytes: bytes, code: str, proxies: dict = None):
+    """横式书衣摊开图裁出正面那半（固定右半），作直式海報。
+
+    DMM 对这类番号的 pl.jpg 与 JAVDB 摊开图相同（实测 KAWD-898/SORA-611/
+    NNPJ-505，800×538），并无更大直式来源，只能裁图。摊开图版式固定为
+    [背面|书脊|正面]，正面在右半；边界按实体版式几何切（135/284，
+    800×538 → 380×538）。曾用 DMM ps.jpg 模板比对决定左右，但 ps 常对
+    不上同作品（AMBI-166 两边 MSE 都破万，噪声选到背面），已废弃。
+    返回裁后 JPEG 字节；失败返回 None（保留原横式图）。
+    """
+    try:
+        from io import BytesIO
+        from PIL import Image
+        spread = Image.open(BytesIO(spread_bytes)).convert("RGB")
+        w, h = spread.size
+        if w <= h:
+            return None
+        front_w = max(1, round(w * _FRONT_SIDE_FRAC))
+        crop = spread.crop((w - front_w, 0, w, h))
+        out = BytesIO()
+        crop.save(out, "JPEG", quality=92)
+        return out.getvalue()
+    except Exception:
+        return None
 
 class WorkerSignals(QObject):
     started = Signal(str)           # filepath
@@ -184,7 +300,21 @@ class ScrapeWorker(QRunnable):
                             self.signals.progress.emit(self.file_path, "正在从 JAVDB 平台刮削数据...")
                             adapter = _get_thread_adapter("javdb", self.proxies)
                             detail = adapter.get_video_by_code(self.code)
-                            if detail:
+                            if detail and not detail.get("actors"):
+                                # 演员为空视为不完整结果：优先用 JAV321 补抓演员，
+                                # JAV321 也拿不到演员时才沿用 JAVDB 结果。
+                                # 未补齐前不写入 javdb 缓存，避免空演员资料被锁 7 天
+                                try:
+                                    if self.is_cancelled:
+                                        self.signals.finished.emit(self.file_path, "cancelled")
+                                        return
+                                    self.signals.progress.emit(self.file_path, "JAVDB 演员为空，正在以 JAV321 补抓演员...")
+                                    actor_fill = _get_thread_adapter("jav321", self.proxies).get_video_by_code(self.code)
+                                    if actor_fill and actor_fill.get("actors"):
+                                        detail["actors"] = actor_fill["actors"]
+                                except Exception as fill_err:
+                                    log.error(f"[JAV321] 演员补抓失败: {fill_err}")
+                            if detail and detail.get("actors"):
                                 detail_cache.put("javdb", self.code, detail)
                         except Exception as scrape_err:
                             last_error = scrape_err
@@ -200,13 +330,40 @@ class ScrapeWorker(QRunnable):
                             adapter_fallback = _get_thread_adapter("jav321", self.proxies)
                             detail = adapter_fallback.get_video_by_code(self.code)
                             if detail:
-                                # 演员为空通常是 JAV321 页面解析失败，不写入缓存以便下次重试
-                                if detail.get("actors"):
+                                # 演员为空或封面缺失通常是 JAV321 页面解析不完整，
+                                # 不写入缓存以便下次重试到完整数据
+                                if detail.get("actors") and detail.get("cover_url"):
                                     detail_cache.put("jav321", self.code, detail)
                                 self.signals.progress.emit(self.file_path, "成功从 JAV321 平台获取到刮削数据。")
                         except Exception as fallback_err:
                             last_error = fallback_err
                             log.error(f"[JAV321] 降级刮削也失败: {fallback_err}")
+
+                # JAVDB / JAV321 都拿不到資料（登入頁、限流、查無）時，
+                # JABLE 當最後備援來源，避免把存在的影片誤判成「找不到番號」
+                if not detail:
+                    try:
+                        if self.is_cancelled:
+                            self.signals.finished.emit(self.file_path, "cancelled")
+                            return
+                        self.signals.progress.emit(self.file_path, "JAVDB/JAV321 查無資料，改由 JABLE 搜尋...")
+                        jd = fetch_jable_page_data(self.code, proxies=self.proxies)
+                        if jd and (jd.get("title") or jd.get("actors")):
+                            detail = {
+                                "code": self.code,
+                                "title": jd.get("title") or self.code,
+                                "actors": jd.get("actors") or [],
+                                "tags": jd.get("tags") or [],
+                                "cover_url": jd.get("cover_url") or "",
+                                "magnets": [],
+                                "jable_merged": True,
+                            }
+                            actors_txt = ", ".join(detail["actors"]) or "無"
+                            self.signals.progress.emit(self.file_path, f"已由 JABLE 取得影片資訊（演員: {actors_txt}）")
+                            log.info(f"[JABLE] 作為備援來源取得 {self.code} 影片資訊")
+                    except Exception as jable_fb_err:
+                        last_error = last_error or jable_fb_err
+                        log.error(f"[JABLE] 備援搜尋失敗 {self.code}: {jable_fb_err}")
 
                 if not detail:
                     # 区分"确实查不到"与"网络/代理异常"，否则用户无从排查
@@ -223,23 +380,38 @@ class ScrapeWorker(QRunnable):
                 if not self.file_path.startswith("__virtual__:"):
                     detail["magnets"] = []
 
-                # JAVDB 横式封面常是剧照，尝试改用 DMM 官方海报（直式封面不受影响）
+                # JAVDB 横式封面常是剧照，尝试改用 DMM 官方海报（直式封面不受影响）。
+                # 演员仍为空的不完整结果不入缓存，避免空演员资料被锁 7 天
                 try:
-                    if fix_landscape_cover(detail, self.code, self.proxies):
+                    if fix_landscape_cover(detail, self.code, self.proxies) and detail.get("actors"):
                         detail_cache.put("javdb", self.code, detail)
                 except Exception as cover_err:
                     log.debug(f"[COVER] 封面修正失败 {self.code}: {cover_err}")
 
-                # 合并 JABLE 标签（中出/白虎 等动作标签）：JAVDB 为主、JABLE 去重附加。
-                # 成功后随 detail 一起进缓存（jable_merged 标记避免重复出网）
-                if self.merge_jable_tags and not detail.get("jable_merged"):
+                # JABLE 一次抓取：演員為空時補齊演員 + 合併動作標籤（中出/白虎 等）。
+                # 頁面只抓一次；無論成敗都以 jable_merged 標記避免重複出網
+                need_actors = not detail.get("actors")
+                jable_data = None
+                if (self.merge_jable_tags or need_actors) and not detail.get("jable_merged"):
                     try:
-                        jable_tags = fetch_jable_tags(self.code, proxies=self.proxies)
-                        if jable_tags:
-                            detail["tags"] = merge_tags(detail.get("tags", []), jable_tags)
+                        jable_data = fetch_jable_page_data(self.code, proxies=self.proxies)
+                        if jable_data.get("actors") and need_actors:
+                            detail["actors"] = jable_data["actors"]
+                            log.info(f"[JABLE] 演員為空，已由 JABLE 補齊 {self.code}: {', '.join(jable_data['actors'])}")
+                            self.signals.progress.emit(self.file_path, f"演員為空，已由 JABLE 補齊: {', '.join(jable_data['actors'])}")
                     except Exception as jable_err:
-                        log.debug(f"[JABLE] 合并标签失败 {self.code}: {jable_err}")
+                        log.debug(f"[JABLE] 抓取失敗 {self.code}: {jable_err}")
                     detail["jable_merged"] = True
+                if jable_data and self.merge_jable_tags:
+                    jable_tags = jable_data.get("tags") or []
+                    if jable_tags:
+                        detail["tags"] = merge_tags(detail.get("tags", []), jable_tags)
+                # 演員補齊後補寫緩存，避免下輪對同番號重刮
+                if need_actors and detail.get("actors"):
+                    try:
+                        detail_cache.put("javdb", self.code, detail)
+                    except Exception:
+                        pass
 
                 self.signals.preview_loaded.emit(self.file_path, detail)
 
@@ -415,8 +587,21 @@ class ScrapeWorker(QRunnable):
                         if self.is_cancelled:
                             self.signals.finished.emit(self.file_path, "cancelled")
                             return
+                        poster_bytes = r.content
+                        # 横式书衣摊开图裁出正面作直式海報（fanart 仍保留整张摊开图）
+                        try:
+                            from io import BytesIO
+                            from PIL import Image
+                            _im = Image.open(BytesIO(r.content))
+                            if _im.width > _im.height:
+                                cropped = build_portrait_poster_from_landscape(
+                                    r.content, self.code, self.proxies)
+                                if cropped:
+                                    poster_bytes = cropped
+                        except Exception:
+                            pass
                         with open(os.path.join(target_folder, "poster.jpg"), "wb") as f:
-                            f.write(r.content)
+                            f.write(poster_bytes)
                         # NFO 引用了 fanart.jpg，必须真实落盘一份
                         with open(os.path.join(target_folder, "fanart.jpg"), "wb") as f:
                             f.write(r.content)

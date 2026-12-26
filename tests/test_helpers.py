@@ -237,11 +237,268 @@ def test_merge_tags_dedup_and_order():
 def test_build_dmm_cover_candidates():
     from gui.scrape_worker import build_dmm_cover_candidates
     cands = build_dmm_cover_candidates("SDNM-523")
+    assert "https://pics.dmm.co.jp/digital/video/sdnm00523/sdnm00523pl.jpg" in cands
     assert "https://pics.dmm.co.jp/digital/video/1sdnm00523/1sdnm00523pl.jpg" in cands
     assert "https://pics.dmm.co.jp/digital/video/h_086sdnm00523/h_086sdnm00523pl.jpg" in cands
+    assert "https://pics.dmm.co.jp/mono/movie/sdnm00523/sdnm00523pl.jpg" in cands
+    # 无前缀 ID 排最前（kawd00898 这类旧片只有无前缀 ID）
+    assert cands[0] == "https://pics.dmm.co.jp/digital/video/sdnm00523/sdnm00523pl.jpg"
     # 非标准番号不给候选
     assert build_dmm_cover_candidates("") == []
     assert build_dmm_cover_candidates("FC2-PPV-1234567") == []
+
+
+# ---------- scrape_worker: DMM 占位图识别（ABF-242 海报错图教训） ----------
+
+_DMM_FAKE_PLACEHOLDER = b"DMM-NO-IMAGE-PLACEHOLDER"
+
+
+class _FakeResp:
+    def __init__(self, content, status_code=200, content_type="image/jpeg"):
+        self.content = content
+        self.status_code = status_code
+        self.headers = {"content-type": content_type}
+
+
+def _landscape_jpeg_bytes() -> bytes:
+    from io import BytesIO
+    from PIL import Image
+    buf = BytesIO()
+    Image.new("RGB", (840, 566)).save(buf, "JPEG")
+    return buf.getvalue()
+
+
+def _portrait_jpeg_bytes() -> bytes:
+    from io import BytesIO
+    from PIL import Image
+    buf = BytesIO()
+    Image.new("RGB", (590, 800)).save(buf, "JPEG")
+    return buf.getvalue()
+
+
+def test_is_dmm_placeholder_by_digest(monkeypatch):
+    import hashlib
+    import gui.scrape_worker as sw
+    monkeypatch.setattr(sw, "_DMM_PLACEHOLDER_SHA256",
+                        hashlib.sha256(_DMM_FAKE_PLACEHOLDER).hexdigest())
+    assert sw._is_dmm_placeholder(_DMM_FAKE_PLACEHOLDER)
+    # 与摘要不符但等于现场取回的占位图（缓存预置，不出网）也识别为占位图
+    monkeypatch.setattr(sw, "_DMM_PLACEHOLDER_SHA256", "0" * 64)
+    monkeypatch.setitem(sw._dmm_placeholder_cache, "{}", _DMM_FAKE_PLACEHOLDER)
+    assert sw._is_dmm_placeholder(_DMM_FAKE_PLACEHOLDER)
+    assert not sw._is_dmm_placeholder(b"real poster bytes")
+
+
+def test_fix_landscape_cover_keeps_cover_when_dmm_placeholder_only(monkeypatch):
+    """横式 JAVDB 封面 + DMM 全是占位图 → 保留原封面（ABF-242 情境）。"""
+    import gui.scrape_worker as sw
+    detail = {"cover_url": "https://c0.jdbstatic.com/covers/0e/0edm90.jpg"}
+    requested = []
+
+    def fake_get(url, **kwargs):
+        requested.append(url)
+        if "jdbstatic.com" in url:
+            return _FakeResp(_landscape_jpeg_bytes())
+        return _FakeResp(_DMM_FAKE_PLACEHOLDER)
+
+    monkeypatch.setattr(sw.requests, "get", fake_get)
+    monkeypatch.setitem(sw._dmm_placeholder_cache, "{}", _DMM_FAKE_PLACEHOLDER)
+    assert sw.fix_landscape_cover(detail, "ABF-242") is False
+    assert detail["cover_url"] == "https://c0.jdbstatic.com/covers/0e/0edm90.jpg"
+    assert any("pics.dmm.co.jp" in u for u in requested)  # 确实尝试过 DMM 候选
+
+
+def test_fix_landscape_cover_replaces_with_real_dmm_poster(monkeypatch):
+    """横式 JAVDB 封面 + DMM 有真海报 → 正常替换。"""
+    import gui.scrape_worker as sw
+    detail = {"cover_url": "https://c0.jdbstatic.com/covers/xx/XxYyZz.jpg"}
+
+    def fake_get(url, **kwargs):
+        if "jdbstatic.com" in url:
+            return _FakeResp(_landscape_jpeg_bytes())
+        return _FakeResp(_portrait_jpeg_bytes())  # 真 DMM 海报（直式）
+
+    monkeypatch.setattr(sw.requests, "get", fake_get)
+    monkeypatch.setitem(sw._dmm_placeholder_cache, "{}", _DMM_FAKE_PLACEHOLDER)
+    assert sw.fix_landscape_cover(detail, "SDNM-523") is True
+    assert detail["cover_url"].startswith("https://pics.dmm.co.jp/digital/video/")
+
+
+def test_fix_landscape_cover_skips_dmm_for_portrait_cover(monkeypatch):
+    """直式封面可信，不请求 DMM。"""
+    import gui.scrape_worker as sw
+    detail = {"cover_url": "https://c0.jdbstatic.com/covers/xx/XxYyZz.jpg"}
+    requested = []
+
+    def fake_get(url, **kwargs):
+        requested.append(url)
+        return _FakeResp(_portrait_jpeg_bytes())
+
+    monkeypatch.setattr(sw.requests, "get", fake_get)
+    assert sw.fix_landscape_cover(detail, "SDNM-523") is False
+    assert detail["cover_url"] == "https://c0.jdbstatic.com/covers/xx/XxYyZz.jpg"
+    assert all("pics.dmm.co.jp" not in u for u in requested)
+
+
+def test_upgrade_samples_cover_from_stale_cache(monkeypatch):
+    """舊快取的 /samples/ 劇照封面 → 自動升級成 /covers/ 真封面（ABF-242 情境）。
+
+    升級後仍是橫式時會再試 DMM（本測試 DMM 全 404），但已升級成功即回 True。
+    """
+    import gui.scrape_worker as sw
+    detail = {"cover_url": "https://c0.jdbstatic.com/samples/0e/0edm90_l_0.jpg"}
+    requested = []
+
+    def fake_get(url, **kwargs):
+        requested.append(url)
+        if "/covers/" in url:
+            return _FakeResp(_landscape_jpeg_bytes())
+        return _FakeResp(b"", status_code=404, content_type="text/html")
+
+    monkeypatch.setattr(sw.requests, "get", fake_get)
+    assert sw.fix_landscape_cover(detail, "ABF-242") is True
+    assert detail["cover_url"] == "https://c0.jdbstatic.com/covers/0e/0edm90.jpg"
+    assert requested[0] == "https://c0.jdbstatic.com/covers/0e/0edm90.jpg"
+
+
+def test_fix_landscape_cover_skips_landscape_dmm_candidate(monkeypatch):
+    """橫式 JAVDB 封面 + DMM 候选也是橫式（書衣攤開照）→ 保留原封面。
+
+    海報一律優先直式；DMM 橫式圖不是海報，绝不能拿來替换。
+    """
+    import gui.scrape_worker as sw
+    detail = {"cover_url": "https://c0.jdbstatic.com/covers/xx/XxYyZz.jpg"}
+
+    def fake_get(url, **kwargs):
+        return _FakeResp(_landscape_jpeg_bytes())
+
+    monkeypatch.setattr(sw.requests, "get", fake_get)
+    assert sw.fix_landscape_cover(detail, "KAWD-898") is False
+    assert detail["cover_url"] == "https://c0.jdbstatic.com/covers/xx/XxYyZz.jpg"
+
+
+def test_fix_landscape_cover_samples_upgrade_still_tries_dmm(monkeypatch):
+    """samples 升級後仍是橫式 → 繼續嘗試 DMM 直式海報。"""
+    import gui.scrape_worker as sw
+    detail = {"cover_url": "https://c0.jdbstatic.com/samples/0e/0edm90_l_0.jpg"}
+
+    def fake_get(url, **kwargs):
+        if "jdbstatic.com" in url:
+            return _FakeResp(_landscape_jpeg_bytes())
+        return _FakeResp(_portrait_jpeg_bytes())  # DMM 直式真海报
+
+    monkeypatch.setattr(sw.requests, "get", fake_get)
+    monkeypatch.setitem(sw._dmm_placeholder_cache, "{}", _DMM_FAKE_PLACEHOLDER)
+    assert sw.fix_landscape_cover(detail, "KAWD-898") is True
+    assert detail["cover_url"].startswith("https://pics.dmm.co.jp/digital/video/")
+
+
+def test_fix_landscape_cover_rejects_tiny_dmm_candidate(monkeypatch):
+    """DMM mono 路徑的 90×122 縮略佔位圖不得當海報（直式判定曾會誤收）。"""
+    import gui.scrape_worker as sw
+    from io import BytesIO
+    from PIL import Image
+    detail = {"cover_url": "https://c0.jdbstatic.com/covers/xx/XxYyZz.jpg"}
+
+    def fake_get(url, **kwargs):
+        if "jdbstatic.com" in url:
+            return _FakeResp(_landscape_jpeg_bytes())
+        buf = BytesIO()
+        Image.new("RGB", (90, 122)).save(buf, "JPEG")
+        return _FakeResp(buf.getvalue())
+
+    monkeypatch.setattr(sw.requests, "get", fake_get)
+    monkeypatch.setitem(sw._dmm_placeholder_cache, "{}", _DMM_FAKE_PLACEHOLDER)
+    assert sw.fix_landscape_cover(detail, "KAWD-898") is False
+    assert detail["cover_url"].startswith("https://c0.jdbstatic.com/")
+
+
+# ---------- scrape_worker: 橫式書衣攤開圖裁正面海報 ----------
+
+def _spread_jpeg_bytes() -> bytes:
+    """800×538 摊开图：左半＝背面（杂讯灰），右半＝正面（渐层，同 ps 内容）。"""
+    from io import BytesIO
+    from PIL import Image
+    ps = Image.new("RGB", (147, 200))
+    for y in range(200):
+        for x in range(0, 147, 10):
+            ps.putpixel((x, y), (200 - y, 50 + x, 100))
+    spread = Image.new("RGB", (800, 538), (30, 30, 30))
+    for y in range(538):
+        for x in range(0, 400, 7):
+            spread.putpixel((x, y), (17 + (x % 23), 5, 9 + (y % 11)))  # 背面杂讯
+    spread.paste(ps.resize((400, 538)), (400, 0))
+    buf = BytesIO()
+    spread.save(buf, "JPEG", quality=95)
+    return buf.getvalue()
+
+
+def test_build_portrait_poster_crops_right_half(monkeypatch):
+    """正面固定在右半：裁幾何右側窗口（800×538 → 380×538），全程不出網。"""
+    import gui.scrape_worker as sw
+    from io import BytesIO
+    from PIL import Image
+
+    def forbidden_get(url, **kwargs):
+        raise AssertionError("crop 不应发出任何网络请求: " + url)
+
+    monkeypatch.setattr(sw.requests, "get", forbidden_get)
+    out = sw.build_portrait_poster_from_landscape(_spread_jpeg_bytes(), "KAWD-898")
+    assert out is not None
+    im = Image.open(BytesIO(out))
+    assert (im.width, im.height) == (380, 538)
+    # 内容应贴近右半（正面）而非左半
+    spread = Image.open(BytesIO(_spread_jpeg_bytes()))
+
+    def gm(a, b):
+        pa = list(a.convert("L").resize((24, 32)).getdata())
+        pb = list(b.convert("L").resize((24, 32)).getdata())
+        return sum((x - y) ** 2 for x, y in zip(pa, pb)) / len(pa)
+
+    assert gm(im, spread.crop((420, 0, 800, 538))) < gm(im, spread.crop((0, 0, 380, 538)))
+
+
+def test_build_portrait_poster_rejects_portrait_input():
+    """直式輸入不裁（交由呼叫端判定，此處僅防禦）。"""
+    import gui.scrape_worker as sw
+    assert sw.build_portrait_poster_from_landscape(_portrait_jpeg_bytes(), "KAWD-898") is None
+
+
+def test_upgrade_samples_cover_404_falls_back_to_dmm(monkeypatch):
+    """/covers/ 不存在時回退原行為：橫式劇照封面嘗試 DMM。"""
+    import gui.scrape_worker as sw
+    detail = {"cover_url": "https://c0.jdbstatic.com/samples/0e/0edm90_l_0.jpg"}
+    requested = []
+
+    def fake_get(url, **kwargs):
+        requested.append(url)
+        if "/covers/" in url:
+            return _FakeResp(b"", status_code=404, content_type="text/html")
+        if "jdbstatic.com" in url:
+            return _FakeResp(_landscape_jpeg_bytes())  # 劇照本身存在
+        return _FakeResp(_DMM_FAKE_PLACEHOLDER)  # DMM 佔位圖
+
+    monkeypatch.setattr(sw.requests, "get", fake_get)
+    monkeypatch.setitem(sw._dmm_placeholder_cache, "{}", _DMM_FAKE_PLACEHOLDER)
+    assert sw.fix_landscape_cover(detail, "ABF-242") is False
+    assert detail["cover_url"] == "https://c0.jdbstatic.com/samples/0e/0edm90_l_0.jpg"
+    assert any("pics.dmm.co.jp" in u for u in requested)
+
+
+# ---------- controller: Cookie 欄位解析（純值曾存成 {} 導致「重啟後沒保存」） ----------
+
+def test_cookie_text_to_dict_formats():
+    from gui.controller import Controller
+    parse = Controller._cookie_text_to_dict
+    # 整串 k=v
+    d = parse("_jdb_session=abc123; over18=1; locale=zh")
+    assert d == {"_jdb_session": "abc123", "over18": "1", "locale": "zh"}
+    # 純值（貼 _jdb_session 的值，沒有 =）→ 兜底為 _jdb_session
+    assert parse("0a1b2c3d-e4f5-6789-abcd-ef0123456789") == \
+        {"_jdb_session": "0a1b2c3d-e4f5-6789-abcd-ef0123456789"}
+    # 空字串 → 空 dict（欄位清空 = 清除 cookie）
+    assert parse("") == {}
+    assert parse(None) == {}
 
 
 # ---------- nfo_generator ----------
@@ -335,3 +592,129 @@ def test_format_target_path_no_trailing_dot_after_truncate(tmp_path):
     detail = {"actors": ["A"], "title": "x" * 78 + "..", "date": ""}
     path = format_target_path("{title}", str(tmp_path), "ABC-1", detail)
     assert not os.path.basename(path).endswith(".")
+
+
+# ---------- JAVDB / JAV321 登入頁防護 ----------
+
+def test_jav321_parse_login_page_returns_none():
+    """JAV321 限流/需登入時回登入頁（h3=登入），不得解析成影片資料。"""
+    from lib.jav321_adapter import Jav321Adapter
+    ad = Jav321Adapter()
+    assert ad._parse_html("<html><body><h3>登入</h3></body></html>",
+                          "https://www.jav321.com/login", "SABA-742") is None
+
+
+def test_jav321_parse_real_page_still_works():
+    from lib.jav321_adapter import Jav321Adapter
+    ad = Jav321Adapter()
+    html = ('<html><body><div class="col-md-9"><h3>影片標題 abc-123</h3>'
+            "<p><b>上市日期:</b> 2024-01-01</p></div></body></html>")
+    d = ad._parse_html(html, "https://www.jav321.com/video/abc00123", "ABC-123")
+    assert d is not None and d["title"].startswith("影片標題")
+
+
+def test_javdb_search_login_redirect_returns_none(monkeypatch):
+    """JAVDB Cookie 無效時 /search 被導向 /login，應回 None 並警告而非當查無結果。"""
+    from lib import AdapterFactory  # 先載 lib，javdb_api 才會註冊到 sys.modules
+    import javdb_api as japi
+    api = japi.JavdbAPI(domain_index=0)
+
+    class _Resp:
+        url = "https://javdb.com/login"
+        status_code = 200
+        text = "<html><head><title>登入 | JavDB 成人影片數據庫</title></head></html>"
+
+    monkeypatch.setattr(api, "get", lambda path, **kw: _Resp())
+    assert api.get_video_by_code("ABC-1") is None
+
+
+# ---------- JABLE 演員/標籤 helper ----------
+
+class _FakeJableResp:
+    status_code = 200
+    text = ('<html><head>'
+            '<meta property="og:image" content="https://assets-cdn.jable.tv/contents/videos_screenshots/0/123/adn-462.jpg">'
+            '</head><body>'
+            '<h4 class="title">ADN-462 影片標題 奏みく</h4>'
+            '<div class="tags"><a>中出</a><a>白虎</a></div>'
+            "<div class=\"actors\">"
+            '<a href="https://jable.tv/models/miku/"><h6>奏みく</h6></a>'
+            "</div></body></html>")
+
+
+class _FakeSession:
+    def __init__(self, **kw):
+        self.headers = {}
+
+    def get(self, *a, **kw):
+        return _FakeJableResp()
+
+
+def test_fetch_jable_page_data_parses_tags_and_actors(monkeypatch):
+    from lib import jable_helper
+    monkeypatch.setattr(jable_helper, "CALocalSession", _FakeSession)
+    monkeypatch.setattr(jable_helper, "prepare_local_ca_bundle", lambda: None)
+    data = jable_helper.fetch_jable_page_data("ADN-462")
+    assert data["tags"] == ["中出", "白虎"]
+    assert data["actors"] == ["奏みく"]
+    assert data["title"] == "影片標題 奏みく"  # 番號前綴去除，避免與 {code} 樣板重複
+    assert data["cover_url"] == "https://assets-cdn.jable.tv/contents/videos_screenshots/0/123/adn-462.jpg"
+
+
+def test_extract_jable_actors_real_markup():
+    """jable 實測結構：名字在 span title，頭像文字只有首字；排除分類根連結。"""
+    from bs4 import BeautifulSoup
+    from lib.jable_helper import _extract_jable_actors
+    html = ("<div>"
+            '<a class="h5 text-light" href="https://jable.tv/models/">👩 按女優</a>'
+            '<a class="model" href="https://jable.tv/models/f0e279c00b2a7e1aca2ef4d31d611020/">'
+            '<span class="placeholder rounded-circle" title="三宮つばき">三</span></a>'
+            '<a class="model" href="https://jable.tv/models/natsume-ayumi/">'
+            '<span class="placeholder rounded-circle" title="夏目彩春">夏</span></a>'
+            "</div>")
+    assert _extract_jable_actors(BeautifulSoup(html, "lxml")) == ["三宮つばき", "夏目彩春"]
+
+
+def test_extract_jable_actors_primary_selector():
+    from bs4 import BeautifulSoup
+    from lib.jable_helper import _extract_jable_actors
+    html = ('<div class="video-info"><div class="actors">'
+            '<a href="https://jable.tv/models/sannomiya-tsubaki/"><h6>三宮つばき</h6></a>'
+            '<a href="https://jable.tv/models/natsume-ayumi/"><h6>夏目彩春</h6></a>'
+            "</div></div>")
+    assert _extract_jable_actors(BeautifulSoup(html, "lxml")) == ["三宮つばき", "夏目彩春"]
+
+
+def test_extract_jable_actors_avatar_img_variant():
+    """有頭像圖的晶片：名字在 <img title>（ADN-463 夏目彩春 實測結構）。"""
+    from bs4 import BeautifulSoup
+    from lib.jable_helper import _extract_jable_actors
+    html = ('<a class="model" href="https://jable.tv/models/hara-sarasa/">'
+            '<img class="avatar rounded-circle" '
+            'src="https://assets-cdn.jable.tv/contents/models/38/s1_Hara Sarasa.jpg" '
+            'width="24" height="24" data-toggle="tooltip" data-placement="bottom" '
+            'title="夏目彩春"></a>')
+    assert _extract_jable_actors(BeautifulSoup(html, "lxml")) == ["夏目彩春"]
+
+
+def test_extract_jable_actors_fallback_and_filters():
+    from bs4 import BeautifulSoup
+    from lib.jable_helper import _extract_jable_actors
+    html = ('<div>'
+            '<a href="https://jable.tv/models/all/">全部</a>'
+            '<a href="https://jable.tv/models/miku-kanade/">奏みく</a>'
+            "</div>")
+    assert _extract_jable_actors(BeautifulSoup(html, "lxml")) == ["奏みく"]
+
+
+def test_merge_actors_dedup_keep_order():
+    from lib.jable_helper import merge_actors
+    assert merge_actors(["A", "B"], ["B", "C", " ", ""]) == ["A", "B", "C"]
+    assert merge_actors(None, ["X"]) == ["X"]
+    assert merge_actors(["X"], None) == ["X"]
+
+
+def test_fetch_jable_page_data_empty_code():
+    from lib import jable_helper
+    assert jable_helper.fetch_jable_page_data("") == {}
+    assert jable_helper.fetch_jable_tags("") == []
