@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import shutil
 import requests
@@ -23,7 +24,7 @@ from gui.task_persister import (
 )
 from gui.widgets import (
     SortableTableWidgetItem, PhotoDialog, ClickableLabel, ConflictResolutionDialog,
-    MultiCodeInputDialog
+    DuplicateScanDialog, MultiCodeInputDialog
 )
 from gui.image_loader import ImageLoadWorker, SearchWorker
 from gui import task_status as TS
@@ -31,7 +32,9 @@ from gui import task_status as TS
 # 导入公共辅助类
 from helpers.subtitle_helper import find_matching_subtitles
 from helpers.player_helper import FILE_MANAGER_OPEN_LABEL
-from helpers.duplicate_detector import build_organized_code_index
+from helpers.duplicate_detector import (
+    build_organized_code_index, find_duplicate_video_groups, _COPY_SUFFIX_RE
+)
 from helpers.player_helper import play_video, open_local_folder
 from helpers.template_helper import (
     format_target_path, DEFAULT_RENAME_TEMPLATE, LEGACY_DEFAULT_RENAME_TEMPLATES
@@ -42,6 +45,9 @@ log = get_logger(__name__)
 
 # 支持的视频扩展名（导入过滤与目标目录扫描共用）
 VIDEO_EXTENSIONS = ('.mp4', '.mkv', '.avi', '.wmv', '.mov', '.flv', '.rmvb')
+
+# 重复影片处理选项：下拉索引 ↔ ScrapeWorker.conflict_resolution 值（出厂默认覆盖）
+DUPLICATE_RESOLUTIONS = ["overwrite", "keep_both", "only_meta", "skip"]
 
 
 class ProxyTestWorkerSignals(QObject):
@@ -123,6 +129,7 @@ class Controller:
         self.view.btn_import_dir.clicked.connect(self.import_dir_manually)
         self.view.btn_add_code.clicked.connect(self.add_code_manually)
         self.view.btn_settings.clicked.connect(self.open_settings_dialog)
+        self.view.btn_scan_dup.clicked.connect(self.scan_duplicate_videos)
         self.view.confirm_close_callback = self._confirm_close
         self.view.btn_start.clicked.connect(self.start_scraping)
         self.view.btn_organize.clicked.connect(self.start_organizing)
@@ -147,6 +154,7 @@ class Controller:
         self.view.chk_subtitle_tag.toggled.connect(self.save_settings)
         self.view.chk_custom_proxy.toggled.connect(self.save_settings)
         self.view.proxy_input.textChanged.connect(self.save_settings)
+        self.view.duplicate_combo.currentIndexChanged.connect(self.save_settings)
 
         # 右键上下文菜单
         self.view.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -574,6 +582,7 @@ class Controller:
             "merge_jable_tags": self.view.chk_jable_tags.isChecked(),
             "download_samples": self.view.chk_download_samples.isChecked(),
             "write_subtitle_tag": self.view.chk_subtitle_tag.isChecked(),
+            "conflict_resolution": self._configured_conflict_resolution(),
             "custom_proxy": self.view.chk_custom_proxy.isChecked(),
             "proxy_url": self.view.proxy_input.text().strip()
         }
@@ -623,6 +632,10 @@ class Controller:
         self.view.chk_jable_tags.setChecked(settings.get("merge_jable_tags", True))
         self.view.chk_custom_proxy.setChecked(settings.get("custom_proxy", False))
         self.view.proxy_input.setText(settings.get("proxy_url", "http://127.0.0.1:10808"))
+        saved_resolution = settings.get("conflict_resolution", "overwrite")
+        self.view.duplicate_combo.setCurrentIndex(
+            DUPLICATE_RESOLUTIONS.index(saved_resolution)
+            if saved_resolution in DUPLICATE_RESOLUTIONS else 0)
 
     def get_active_proxies(self) -> dict or None:
         if self.view.chk_custom_proxy.isChecked():
@@ -1119,13 +1132,323 @@ class Controller:
                     conflicts.append((fp, info["code"], existing))
 
         if conflicts:
-            dialog = ConflictResolutionDialog(conflicts, self.view)
+            dialog = ConflictResolutionDialog(
+                conflicts, self.view,
+                default_resolution=self._configured_conflict_resolution())
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 return dialog.selected_resolution()
             else:
                 return None  # 取消执行整理
-        
-        return "keep_both"  # 无冲突时，默认保留两者机制
+
+        return self._configured_conflict_resolution()  # 无冲突时按设置面板选择的重复处理方式执行
+
+    def _configured_conflict_resolution(self) -> str:
+        """设置面板选择的重复影片处理方式（无冲突时与冲突框预选共用）。"""
+        try:
+            idx = self.view.duplicate_combo.currentIndex()
+            if 0 <= idx < len(DUPLICATE_RESOLUTIONS):
+                return DUPLICATE_RESOLUTIONS[idx]
+        except (AttributeError, RuntimeError):
+            pass
+        return "overwrite"
+
+    def scan_duplicate_videos(self):
+        """扫描目标目录中同番号的重复影片，弹窗预览并可合并/删除。"""
+        output_dir = self.view.path_input.text().strip()
+        if not output_dir or not os.path.isdir(output_dir):
+            QMessageBox.warning(self.view, "警告", "请先选择有效的目标保存路径！")
+            return
+        groups = self._scan_duplicate_groups_with_progress(output_dir)
+        if groups is None:
+            return  # 用户取消扫描
+        if not groups:
+            QMessageBox.information(self.view, "扫描完成", "未发现重复影片。")
+            return
+        dialog = DuplicateScanDialog(groups, output_dir, self.view)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        actions = dialog.get_actions()
+        if not actions:
+            return
+        if not self._confirm_duplicate_actions(actions, groups):
+            return
+        merged, kept, deleted, errors = self._apply_duplicate_actions(actions, groups)
+        summary = [f"合并(覆盖) {len(merged)} 组：{', '.join(merged) if merged else '－'}",
+                   f"保留两者 {len(kept)} 组：{', '.join(kept) if kept else '－'}",
+                   f"删除 {len(deleted)} 组：{', '.join(deleted) if deleted else '－'}"]
+        if errors:
+            summary.insert(0, f"有 {len(errors)} 项失败：")
+            summary.extend("  " + e for e in errors[:10])
+        QMessageBox.information(self.view, "处理完成", "\n".join(summary))
+        # 处理完自动重扫，让对话框反映最新状态
+        self.scan_duplicate_videos()
+
+    def _confirm_duplicate_actions(self, actions: dict, groups: dict) -> bool:
+        merge_codes = [c for c, a in actions.items() if a == "merge"]
+        delete_codes = [c for c, a in actions.items() if a == "delete"]
+        lines = []
+        if merge_codes:
+            lines.append(f"合并(覆盖) {len(merge_codes)} 组：{', '.join(merge_codes)}")
+            lines.append("　（每组各分段保留最新档，其余同位置旧档删除——该部分无法撤销；"
+                         "次资料夹其余内容并入主夹后移除，搬移部分可撤销整理）")
+        keep_codes = [c for c, a in actions.items() if a == "keep_both"]
+        if keep_codes:
+            lines.append(f"保留两者 {len(keep_codes)} 组：{', '.join(keep_codes)}")
+            lines.append("　（全部搬进主资料夹：最新档用标准名、旧档加 _副本，不删除任何档案；搬移可撤销整理）")
+        if delete_codes:
+            n_del = 0
+            for c in delete_codes:
+                if c in groups:
+                    n_del += len(groups[c]) - len(self._bucket_by_identity(groups[c]))
+            lines.append(f"永久删除 {len(delete_codes)} 组的 {n_del} 个多余档案"
+                         "（每分段保留最新档，CD1/CD2 独立计算）——无法撤销！")
+        reply = QMessageBox.question(
+            self.view, "确认处理", "\n".join(lines) + "\n\n确定执行吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _scan_duplicate_groups_with_progress(self, output_dir: str) -> dict or None:
+        """后台线程扫描重复影片，前台弹可取消进度框。用户取消返回 None。"""
+        import threading
+        import time
+        from PySide6.QtWidgets import QApplication, QProgressDialog
+
+        dlg = QProgressDialog("正在扫描目标目录中的影片...", "取消", 0, 0, self.view)
+        dlg.setWindowTitle("扫描重复影片")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(300)
+
+        state = {"done": False, "cancelled": False, "seen": 0}
+        result = {}
+
+        def on_progress(seen, _total):
+            state["seen"] = seen
+
+        def work():
+            result.update(find_duplicate_video_groups(
+                output_dir,
+                cancel_check=lambda: state["cancelled"],
+                progress=on_progress,
+            ))
+            state["done"] = True
+
+        threading.Thread(target=work, daemon=True).start()
+        while not state["done"]:
+            if dlg.wasCanceled():
+                state["cancelled"] = True
+                return None
+            if state["seen"]:
+                dlg.setLabelText(f"正在扫描目标目录中的影片... 已读取 {state['seen']} 个影片档")
+            QApplication.processEvents()
+            time.sleep(0.03)
+        dlg.close()
+        return result
+
+    @staticmethod
+    def _dedupe_target_name(folder: str, filename: str, reserved=()) -> str:
+        """folder 内 filename 撞名（或命中 reserved 保留名）时追加 _副本/_副本2…。"""
+        base, ext = os.path.splitext(filename)
+        candidate = os.path.join(folder, filename)
+        idx = 1
+        while os.path.exists(candidate) or candidate in reserved:
+            tag = "_副本" if idx == 1 else f"_副本{idx}"
+            candidate = os.path.join(folder, f"{base}{tag}{ext}")
+            idx += 1
+        return candidate
+
+    @staticmethod
+    def _is_redundant_meta(name: str, rel_dir: str) -> bool:
+        """同名时可直接删除的冗余元数据（主夹已有同片同名档案）。"""
+        lower = name.lower()
+        if lower.endswith(".nfo") or lower in ("poster.jpg", "fanart.jpg"):
+            return True
+        if rel_dir == "extrafanart" and lower.startswith("fanart") and lower.endswith(".jpg"):
+            return True
+        return False
+
+    @staticmethod
+    def _move_folder_contents(folder: str, primary_folder: str) -> list:
+        """把次资料夹的全部剩余内容并入主资料夹。
+
+        同名冗余元数据（NFO/poster/fanart，主夹已有同片同名档案）直接删除；
+        其他同名档案保守保留在次夹（不覆盖主夹版本）。子目录（如 extrafanart）
+        逐档并入；搬空后由深层到浅层自动移除目录（非空自动失败）。
+        返回 [(原路径, 新路径), ...] 供撤销日志记账。
+        """
+        moves = []
+        for root, _dirs, files in os.walk(folder, topdown=False):
+            rel = os.path.relpath(root, folder)
+            rel_dir = "." if rel == "." else os.path.basename(rel) if os.path.dirname(rel) == "." else rel.split(os.sep)[0]
+            for name in files:
+                src = os.path.join(root, name)
+                dst = os.path.join(primary_folder, name) if rel == "." \
+                    else os.path.join(primary_folder, rel, name)
+                if os.path.exists(dst):
+                    if Controller._is_redundant_meta(name, rel_dir):
+                        try:
+                            os.remove(src)  # 同片冗余元数据，删次夹版本
+                        except OSError as e:
+                            log.error(f"删除冗余元数据失败 {src}: {e}")
+                    continue  # 其他同名保留主夹版本
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                try:
+                    os.rename(src, dst)
+                    moves.append([src, dst])
+                except OSError as e:
+                    log.error(f"合并搬移失败 {src} -> {dst}: {e}")
+            try:
+                os.rmdir(root)  # 已搬空才删得掉
+            except OSError:
+                pass
+        return moves
+
+    @staticmethod
+    def _remove_archive_metadata(folder: str):
+        """删除归档文件夹内本工具生成的冗余元数据（NFO/海报/剧照），不碰其他文件。"""
+        for name in ("poster.jpg", "fanart.jpg"):
+            try:
+                p = os.path.join(folder, name)
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+        try:
+            nfo_files = [f for f in os.listdir(folder) if f.lower().endswith(".nfo")]
+        except OSError:
+            nfo_files = []
+        for name in nfo_files:
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
+        extrafanart = os.path.join(folder, "extrafanart")
+        if os.path.isdir(extrafanart):
+            try:
+                for f in os.listdir(extrafanart):
+                    if f.startswith("fanart") and f.endswith(".jpg"):
+                        os.remove(os.path.join(extrafanart, f))
+                os.rmdir(extrafanart)  # 非空自动失败，不误删
+            except OSError:
+                pass
+
+    @staticmethod
+    def _bucket_by_identity(files: list) -> dict:
+        """按分段身份分组（CD1/CD2/基础各自独立），每桶新→旧排序。"""
+        buckets = {}
+        for f in files:
+            buckets.setdefault(f.get("identity", ""), []).append(f)
+        for lst in buckets.values():
+            lst.sort(key=lambda f: f["mtime"], reverse=True)
+        return buckets
+
+    def _apply_duplicate_actions(self, actions: dict, groups: dict):
+        """执行扫描对话框选择的合并(覆盖)/保留两者/删除（分段级：CD1/CD2 各自保留一份）。
+
+        返回 (merged, kept, deleted, errors)。
+        """
+        from helpers.subtitle_helper import find_matching_subtitles, move_and_rename_subtitles
+        from gui.folder_cleaner import clean_empty_parent_dirs, remove_empty_dir
+
+        merged, kept, deleted, errors = [], [], [], []
+        touched_parents = set()
+        for code, action in actions.items():
+            files = groups.get(code) or []
+            if len(files) < 2:
+                continue
+            primary = files[0]  # 全组最新档，其所在资料夹为主夹
+            primary_folder = primary["folder"]
+            try:
+                moves = []
+                buckets = self._bucket_by_identity(files)
+                for _ident, lst in buckets.items():
+                    keeper = lst[0]
+                    stem, ext = os.path.splitext(os.path.basename(keeper["path"]))
+                    canonical = _COPY_SUFFIX_RE.sub('', stem) + ext
+                    canonical_path = os.path.join(primary_folder, canonical)
+                    if action == "delete":
+                        # 同分段较旧拷贝删除（不可撤销）
+                        for old in lst[1:]:
+                            try:
+                                subs = find_matching_subtitles(old["path"])
+                                if os.path.exists(old["path"]):
+                                    os.remove(old["path"])
+                                for sub in subs:
+                                    if os.path.exists(sub):
+                                        os.remove(sub)
+                            except OSError as e:
+                                errors.append(f"{code} 删除失败 {os.path.basename(old['path'])}: {e}")
+                                continue
+                            if old["folder"] != primary_folder:
+                                touched_parents.add(old["folder"])
+                    else:
+                        # merge(覆盖)：旧档删除；keep_both：旧档搬进主夹加 _副本
+                        for old in lst[1:]:
+                            o_stem, o_ext = os.path.splitext(os.path.basename(old["path"]))
+                            o_canonical = _COPY_SUFFIX_RE.sub('', o_stem) + o_ext
+                            subs = find_matching_subtitles(old["path"])
+                            if action == "merge":
+                                try:
+                                    if os.path.exists(old["path"]):
+                                        os.remove(old["path"])
+                                    for sub in subs:
+                                        if os.path.exists(sub):
+                                            os.remove(sub)
+                                except OSError as e:
+                                    errors.append(f"{code} 删除旧档失败 {os.path.basename(old['path'])}: {e}")
+                                if old["folder"] != primary_folder:
+                                    touched_parents.add(old["folder"])
+                            else:  # keep_both：避开 keeper 的标准名（reserved），旧档统一加 _副本
+                                target = self._dedupe_target_name(
+                                    primary_folder, o_canonical, reserved={canonical_path})
+                                if os.path.abspath(old["path"]) != os.path.abspath(target):
+                                    os.rename(old["path"], target)
+                                    moves.append([old["path"], target])
+                                for s_src, s_dst in move_and_rename_subtitles(old["path"], target, subs):
+                                    moves.append([s_src, s_dst])
+                                if old["folder"] != primary_folder:
+                                    touched_parents.add(old["folder"])
+                    # keeper 归位主夹并正名为标准名（剥 _副本 链）
+                    kpath = keeper["path"]
+                    kfolder = keeper["folder"]
+                    subs = find_matching_subtitles(kpath)
+                    if kfolder != primary_folder:
+                        target = canonical_path if not os.path.exists(canonical_path) \
+                            else self._dedupe_target_name(primary_folder, canonical)
+                        os.rename(kpath, target)
+                        moves.append([kpath, target])
+                        for s_src, s_dst in move_and_rename_subtitles(kpath, target, subs):
+                            moves.append([s_src, s_dst])
+                        touched_parents.add(kfolder)
+                    elif os.path.basename(kpath) != canonical and not os.path.exists(canonical_path):
+                        os.rename(kpath, canonical_path)
+                        moves.append([kpath, canonical_path])
+                        for s_src, s_dst in move_and_rename_subtitles(kpath, canonical_path, subs):
+                            moves.append([s_src, s_dst])
+                if action == "delete":
+                    for folder in {f["folder"] for f in files if f["folder"] != primary_folder}:
+                        self._remove_archive_metadata(folder)
+                    deleted.append(code)
+                else:
+                    # 次资料夹剩余内容（其他分段、元数据、extrafanart 等）全部并入主夹
+                    for folder in {f["folder"] for f in files if f["folder"] != primary_folder}:
+                        moves.extend(self._move_folder_contents(folder, primary_folder))
+                        touched_parents.add(folder)
+                    # 沿用既有 per-code 撤销日志，追加搬移记录（搬移可撤销；merge 的删除部分不可）
+                    journal = undo_journal.load(code) or {
+                        "code": code, "file_path": primary["path"],
+                        "target_folder": primary_folder, "moves": []}
+                    journal["target_folder"] = primary_folder
+                    journal["moves"] = list(journal.get("moves", [])) + moves
+                    undo_journal.save(code, journal)
+                    (merged if action == "merge" else kept).append(code)
+            except Exception as e:
+                errors.append(f"{code}: {e}")
+        # 清掉清空后的次资料夹与其空演员父夹
+        for folder in touched_parents:
+            remove_empty_dir(folder)
+        clean_empty_parent_dirs(touched_parents)
+        return merged, kept, deleted, errors
 
     def start_scraping(self):
         output_dir = self.view.path_input.text().strip()

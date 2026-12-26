@@ -203,7 +203,7 @@ class ScrapeWorker(QRunnable):
     def __init__(self, file_path: str, code: str, output_dir: str, platform: str, proxies: dict = None, 
                  only_scrape: bool = False, cached_detail: dict = None, extra_files: list = None,
                  rename_template: str = DEFAULT_RENAME_TEMPLATE, download_samples: bool = True,
-                 write_subtitle_tag: bool = True, conflict_resolution: str = "keep_both",
+                  write_subtitle_tag: bool = True, conflict_resolution: str = "overwrite",
                  force_refresh: bool = False, apply_template_to_filename: bool = False,
                  merge_jable_tags: bool = True):
         super().__init__()

@@ -718,3 +718,95 @@ def test_fetch_jable_page_data_empty_code():
     from lib import jable_helper
     assert jable_helper.fetch_jable_page_data("") == {}
     assert jable_helper.fetch_jable_tags("") == []
+
+
+# ---------- duplicate_detector: 重複影片掃描 ----------
+
+def test_find_duplicate_video_groups(tmp_path):
+    """同番號跨資料夾/同夾 _副本 都算一組；單檔番號不回報；番號取資料夾前綴優先。"""
+    from helpers.duplicate_detector import find_duplicate_video_groups
+    out = tmp_path / "out"
+    a = out / "演員A" / "[ABC-1] 舊"
+    b = out / "演員B" / "[ABC-1] 新"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    (a / "ABC-1.mp4").write_bytes(b"x" * 10)
+    (a / "ABC-1_副本.mp4").write_bytes(b"x" * 5)
+    (b / "ABC-1.mkv").write_bytes(b"x" * 20)
+    # 固定時間戳：B 夾較新（同刻度連續寫入 mtime 會平手，排序測試需決定性）
+    os.utime(a / "ABC-1.mp4", (1000, 1000))
+    os.utime(a / "ABC-1_副本.mp4", (1000, 1000))
+    os.utime(b / "ABC-1.mkv", (2000, 2000))
+    c = out / "[DEF-2] 單"
+    c.mkdir(parents=True)
+    (c / "DEF-2.mp4").write_bytes(b"x")
+    d = out / "misc"  # 資料夾無前綴 → 從檔名提取番號（extract_code 需 3~5 位數字）
+    d.mkdir(parents=True)
+    (d / "GHI-345.mp4").write_bytes(b"x")
+    (d / "GHI-345_副本.mp4").write_bytes(b"x")
+
+    groups = find_duplicate_video_groups(str(out))
+    assert set(groups) == {"ABC-1", "GHI-345"}
+    assert len(groups["ABC-1"]) == 3
+    # 新→舊排序：最新檔（跨資料夾合併時的主檔）在首位
+    assert groups["ABC-1"][0]["folder"] == str(b)
+    assert groups["GHI-345"][0]["folder"] == str(d)
+    assert find_duplicate_video_groups("") == {}
+
+
+def test_find_duplicate_video_groups_cd_segments(tmp_path):
+    """CD1/CD2 同夾不算重複（分段獨立）；同分段多份拷貝才算；_副本 鏈不影響分段判定。"""
+    from helpers.duplicate_detector import find_duplicate_video_groups
+    p = tmp_path / "[IPX-858] x"
+    p.mkdir()
+    (p / "IPX-858-CD1.mp4").write_bytes(b"a")
+    (p / "IPX-858-CD2.mp4").write_bytes(b"b")
+    (p / "IPX-858-CD1_副本_副本.mp4").write_bytes(b"c")  # CD1 的第二份 → 重複
+    (p / "IPX-858-CD2_副本_副本.mp4").write_bytes(b"d")  # CD2 的第二份 → 重複
+    # 另一部片只有 CD1+CD2 各一份 → 不應出現
+    q = tmp_path / "[OKA-1] y"
+    q.mkdir()
+    (q / "OKA-1-CD1.mp4").write_bytes(b"e")
+    (q / "OKA-1-CD2.mp4").write_bytes(b"f")
+
+    groups = find_duplicate_video_groups(str(tmp_path))
+    assert set(groups) == {"IPX-858"}
+    idents = {f["identity"] for f in groups["IPX-858"]}
+    assert idents == {"CD1", "CD2"}
+    assert len(groups["IPX-858"]) == 4
+
+
+def test_find_duplicate_video_groups_cancel(tmp_path):
+    """cancel_check 立即為真 → 回空結果。"""
+    from helpers.duplicate_detector import find_duplicate_video_groups
+    p = tmp_path / "[ABC-1] x"
+    p.mkdir()
+    (p / "ABC-1.mp4").write_bytes(b"x")
+    (p / "ABC-1_副本.mp4").write_bytes(b"x")
+    groups = find_duplicate_video_groups(str(tmp_path), cancel_check=lambda: True)
+    assert groups == {}
+
+
+def test_merge_folder_contents(tmp_path):
+    """合併：次資料夾全部內容併入主夾；同名保留主夾版本；子目錄逐檔併入後清夾。"""
+    from gui.controller import Controller
+    primary = tmp_path / "primary"
+    sec = tmp_path / "sec"
+    (primary / "extrafanart").mkdir(parents=True)
+    (sec / "extrafanart").mkdir(parents=True)
+    (primary / "poster.jpg").write_bytes(b"p")
+    (primary / "extrafanart" / "fanart1.jpg").write_bytes(b"a")
+    (sec / "poster.jpg").write_bytes(b"secondary-wins-nope")  # 同名元数据 → 刪次夾冗余版本
+    (sec / "extra.jpg").write_bytes(b"e")                     # 搬移
+    (sec / "extrafanart" / "fanart2.jpg").write_bytes(b"b")   # 子目錄併入
+
+    moves = Controller._move_folder_contents(str(sec), str(primary))
+
+    assert (primary / "extra.jpg").read_bytes() == b"e"
+    assert (primary / "poster.jpg").read_bytes() == b"p"  # 主夾版本未被覆蓋
+    assert (primary / "extrafanart" / "fanart1.jpg").exists()
+    assert (primary / "extrafanart" / "fanart2.jpg").read_bytes() == b"b"
+    moved_dsts = {dst for _src, dst in moves}
+    assert str(primary / "extra.jpg") in moved_dsts
+    assert str(primary / "extrafanart" / "fanart2.jpg") in moved_dsts
+    assert not sec.exists()  # 搬空後資料夾一併移除

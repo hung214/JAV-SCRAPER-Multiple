@@ -3,7 +3,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QTableWidget,
     QTableWidgetItem, QPushButton, QLabel, QLineEdit,
     QFileDialog, QAbstractItemView, QHeaderView, QRadioButton, QButtonGroup,
-    QCheckBox
+    QCheckBox, QComboBox
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QPixmap, QIcon
@@ -204,6 +204,19 @@ class MainWindow(QMainWindow):
         self.chk_jable_tags.setChecked(True)
         left_layout.addWidget(self.chk_jable_tags)
 
+        # 重复影片处理方式（整理前冲突预检的默认选项；无冲突撞名时也按此执行）
+        dup_row = QHBoxLayout()
+        dup_label = QLabel("重复影片处理:")
+        dup_label.setToolTip("整理时发现同番号已存在的处理方式；冲突预检对话框也会预选此项")
+        dup_row.addWidget(dup_label)
+        self.duplicate_combo = QComboBox()
+        self.duplicate_combo.addItems(["覆盖原有视频", "保留两者 (_副本后缀)", "仅更新元数据与剧照", "跳过重复影片"])
+        self.duplicate_combo.setToolTip(
+            "覆盖：删除旧档后移入新档\n保留两者：新档加 _副本 后缀\n仅更新元数据：不搬视频，只刷新 NFO/海报\n跳过：该番号不做整理")
+        dup_row.addWidget(self.duplicate_combo)
+        dup_row.addStretch()
+        left_layout.addLayout(dup_row)
+
         # 所有权展示与免责声明
         self.lbl_copyright = QLabel(
             "<div style='text-align: center; margin-top: 4px; border-top: 1px solid #E5EAF2; padding-top: 4px;'>"
@@ -345,12 +358,16 @@ class MainWindow(QMainWindow):
         self.btn_add_code.setObjectName("AddCodeBtn")
         self.btn_settings = QPushButton("⚙ 设置")
         self.btn_settings.setObjectName("SettingsBtn")
+        self.btn_scan_dup = QPushButton("🔍 扫描重复")
+        self.btn_scan_dup.setObjectName("ScanDupBtn")
+        self.btn_scan_dup.setToolTip("扫描目标保存目录中同番号的重复影片，可合并或删除")
         btn_row1_layout.addWidget(self.btn_clear)
         btn_row1_layout.addWidget(self.btn_remove_selected)
         btn_row1_layout.addWidget(self.btn_retry_failed)
         btn_row1_layout.addWidget(self.btn_clear_cache)
         btn_row1_layout.addWidget(self.btn_import_dir)
         btn_row1_layout.addWidget(self.btn_add_code)
+        btn_row1_layout.addWidget(self.btn_scan_dup)
         btn_row1_layout.addWidget(self.btn_settings)
         btn_control_layout.addLayout(btn_row1_layout)
 
