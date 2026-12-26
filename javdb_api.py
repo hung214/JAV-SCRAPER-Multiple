@@ -430,10 +430,25 @@ class JavdbAPI:
         """
         encoded_code = quote(code)
         url = f"/search?q={encoded_code}"
-        
+
         response = self.get(url)
         soup = BeautifulSoup(response.text, 'lxml')
-        
+
+        # 搜尋需登入：Cookie 無效/未登入時 JAVDB 會把 /search 導向 /login
+        # （HTTP 200 的登入頁，與「查無結果」完全不同）。必須明確警告，
+        # 否則會靜默降級成 JAV321，而 JAV321 對大量冷門片根本沒有演員欄位，
+        # 使用者只會看到「演員:無」卻不知道是 Cookie 壞了。
+        page_title = (soup.title.string or "") if soup.title else ""
+        final_url = str(getattr(response, "url", "") or "")
+        if "/login" in final_url or "登入" in page_title:
+            if not getattr(self, "_login_warned", False):
+                self._login_warned = True
+                log.warning(
+                    "[JAVDB] 搜尋被導向登入頁：Cookie 無效或未登入。"
+                    "請在瀏覽器登入 JAVDB（確認右上角顯示暱稱）後，"
+                    "重新複製 _jdb_session Cookie 貼到程式。")
+            return None
+
         items = soup.select('div.item a')
         if not items:
             return None

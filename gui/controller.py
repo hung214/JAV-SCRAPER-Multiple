@@ -4,6 +4,7 @@ import shutil
 import requests
 import config
 from lib import undo_journal
+from lib import detail_cache
 from collections import OrderedDict
 from PySide6.QtCore import QThreadPool, Qt, Signal, QRunnable, QObject, QTimer
 from PySide6.QtWidgets import (
@@ -131,6 +132,7 @@ class Controller:
         self.view.btn_save_cookie.clicked.connect(self.save_cookie_config)
         self.view.btn_remove_selected.clicked.connect(self.remove_selected_task)
         self.view.btn_retry_failed.clicked.connect(self.retry_failed_tasks)
+        self.view.btn_clear_cache.clicked.connect(self.clear_detail_cache)
         self.view.table.delete_pressed.connect(self.remove_selected_task)
         self.view.table.cellDoubleClicked.connect(self.handle_cell_double_clicked)
         
@@ -791,11 +793,13 @@ class Controller:
         if count > 1:
             action_scrape = menu.addAction(f"仅刮削选中的影片 ({count}部)")
             action_organize = menu.addAction(f"仅整理选中的影片 ({count}部)")
+            action_rescrape = menu.addAction(f"重新刮削·清除快取 ({count}部)")
             menu.addSeparator()
             action_remove = menu.addAction(f"从列表中移除选中的影片 ({count}部)")
         else:
             action_scrape = menu.addAction("仅刮削此影片")
             action_organize = menu.addAction("仅整理此影片")
+            action_rescrape = menu.addAction("重新刮削·清除快取")
             # 引入直接播放
             filepath = selected_fps[0]
             is_organized = TS.is_success(self.task_files[filepath]["status"])
@@ -821,14 +825,17 @@ class Controller:
         if not any_has_code or any_running:
             action_scrape.setEnabled(False)
             action_organize.setEnabled(False)
-            
+            action_rescrape.setEnabled(False)
+
         global_pos = self.view.table.viewport().mapToGlobal(pos)
         selected_action = menu.exec(global_pos)
-        
+
         if selected_action == action_scrape:
             self.scrape_multiple_tasks(selected_fps)
         elif selected_action == action_organize:
             self.organize_multiple_tasks(selected_fps)
+        elif selected_action == action_rescrape:
+            self.rescrape_selected_fresh(selected_fps)
         elif selected_action == action_remove:
             self.remove_selected_task()
         elif count == 1 and selected_action == action_play:
@@ -1574,11 +1581,16 @@ class Controller:
             tmpl = self.view.tmpl_input.text().strip()
             local_poster_path = os.path.join(format_target_path(tmpl, output_dir, code, detail), "poster.jpg")
             
-            cache_key = (local_poster_path, w, h)
+            # key 需含檔案 mtime：重新刮削覆寫 poster.jpg 後，舊縮圖才不會殘留
+            try:
+                poster_mtime = os.path.getmtime(local_poster_path)
+            except OSError:
+                poster_mtime = None
+            cache_key = (local_poster_path, poster_mtime, w, h)
             if cache_key in self.pixmap_cache:
                 self.view.lbl_cover.setPixmap(self.pixmap_cache[cache_key])
                 poster_loaded = True
-            elif os.path.exists(local_poster_path):
+            elif poster_mtime is not None:
                 pixmap = QPixmap(local_poster_path)
                 if not pixmap.isNull():
                     scaled_pixmap = pixmap.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
@@ -1761,6 +1773,19 @@ class Controller:
         worker.signals.finished.connect(on_test_finished)
         self.thread_pool.start(worker)
 
+    @staticmethod
+    def _cookie_text_to_dict(cookie_str: str) -> dict:
+        """Cookie 欄位文字 → dict。
+
+        支援「k=v; k2=v2」整串格式；不含 '=' 的純值（直接貼 _jdb_session 的值）
+        視為 _jdb_session，與搜尋列的解析行為一致。
+        """
+        from gui.image_loader import _parse_cookie_string
+        cookies_dict = _parse_cookie_string(cookie_str)
+        if not cookies_dict and str(cookie_str or '').strip():
+            cookies_dict = {"_jdb_session": str(cookie_str).strip()}
+        return cookies_dict
+
     def load_cookie_config(self):
         cookie_path = config.COOKIE_FILE
         if os.path.exists(cookie_path):
@@ -1777,13 +1802,11 @@ class Controller:
         if not cookie_str:
             QMessageBox.information(self.view, "提示", "Cookie 为空")
             return
-            
-        cookies_dict = {}
-        for item in cookie_str.split(";"):
-            item = item.strip()
-            if "=" in item:
-                k, v = item.split("=", 1)
-                cookies_dict[k.strip()] = v.strip()
+
+        cookies_dict = self._cookie_text_to_dict(cookie_str)
+        if not cookies_dict:
+            QMessageBox.warning(self.view, "錯誤", "Cookie 無法解析：請貼上 k=v; 格式，或 _jdb_session 的值")
+            return
 
         cookie_path = config.COOKIE_FILE
         try:
@@ -1795,20 +1818,68 @@ class Controller:
 
     def auto_save_cookie_config(self):
         cookie_str = self.view.cookie_input.text().strip()
-        cookies_dict = {}
-        if cookie_str:
-            for item in cookie_str.split(";"):
-                item = item.strip()
-                if "=" in item:
-                    k, v = item.split("=", 1)
-                    cookies_dict[k.strip()] = v.strip()
-        
+        # 欄位清空才存空字典；有內容但解析不到 k=v 時以 _jdb_session 兜底，
+        # 避免純值輸入被存成 {}（曾導致 Cookie「重啟後沒有保存」）
+        cookies_dict = self._cookie_text_to_dict(cookie_str) if cookie_str else {}
+
         cookie_path = config.COOKIE_FILE
         try:
             with open(cookie_path, 'w', encoding='utf-8') as f:
                 json.dump(cookies_dict, f, indent=2)
         except Exception as e:
             log.error(f"自动保存 Cookie 失败: {e}")
+
+    def clear_detail_cache(self):
+        """清除刮削磁碟快取：預設只清清單內番號，清單空則詢問是否全清。"""
+        codes = sorted({info["code"].upper() for info in self.task_files.values() if info.get("code")})
+        if not codes:
+            reply = QMessageBox.question(
+                self.view, "清除快取",
+                "清單內沒有可對應的番號。\n要清除【全部】刮削快取嗎？\n清除後重新刮削將直接連線抓取最新資料。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                n = detail_cache.clear()
+                QMessageBox.information(self.view, "清除快取", f"已清除全部刮削快取，共 {n} 筆。")
+            return
+
+        reply = QMessageBox.question(
+            self.view, "清除快取",
+            f"要清除清單內 {len(codes)} 個番號的刮削快取嗎？\n清除後重新刮削將直接連線抓取最新資料。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            n = detail_cache.clear(codes)
+            QMessageBox.information(self.view, "清除快取", f"已清除 {n} 筆刮削快取（{len(codes)} 個番號）。")
+
+    def rescrape_selected_fresh(self, file_paths):
+        """右鍵重新刮削：先清除這些番號的磁碟快取，再強制重刮（force_refresh=True）。"""
+        targets = []
+        for fp in file_paths:
+            info = self.task_files.get(fp)
+            if not info or not info["code"] or TS.is_running(info["status"]):
+                continue
+            targets.append(fp)
+        if not targets:
+            return
+
+        codes = sorted({self.task_files[fp]["code"].upper() for fp in targets})
+        cleared = detail_cache.clear(codes)
+
+        output_dir = self.view.path_input.text().strip()
+        proxies = self.get_active_proxies()
+        for fp in targets:
+            info = self.task_files[fp]
+            info["status"] = TS.SCRAPING
+            self.view.table.setItem(info["row"], 3, QTableWidgetItem(TS.SCRAPING))
+            worker = ScrapeWorker(fp, info["code"], output_dir, "javdb", proxies, only_scrape=True,
+                                  force_refresh=True)
+            self.start_worker(worker)
+        log.info(f"清除快取 {cleared} 筆後強制重刮 {len(targets)} 個任務")
+        self.save_backup()
+        self.apply_task_filter()
 
     def retry_failed_tasks(self):
         # 按失败阶段分别重试：有 detail 说明刮削已成功、失败发生在整理阶段。

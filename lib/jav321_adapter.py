@@ -4,6 +4,7 @@ JAV321 平台适配器
 """
 
 import os
+import re
 import sys
 import time
 import requests
@@ -102,6 +103,11 @@ class Jav321Adapter(BaseAdapter):
         
         h3 = soup.find("h3")
         title = h3.text.strip() if h3 else ""
+        # JAV321 對未登入/限流會回登入頁（h3 標題=「登入」），不能當影片資料解析，
+        # 否則會產出「[SABA-742] 登入」這種垃圾標題與空演員資料（14:56 大批重刮實例）。
+        if title == "登入" or "/login" in str(final_url or ""):
+            log.warning("[JAV321] 回應為登入頁（限流或需登入），略過本次解析")
+            return None
         if not title:
             # 页面不含标题，解析失败
             return None
@@ -150,6 +156,16 @@ class Jav321Adapter(BaseAdapter):
             # 匹配演员
             if any(k in key_clean for k in ["出演者", "出演", "女优", "女優", "Cast", "cast"]):
                 actors = get_sibling_a_texts(b)
+                if not actors:
+                    # 新版页面演员常是纯文本（无 <a> 链接），如
+                    # <b>出演者</b>: 名前1 &nbsp; 名前2 <br>，改抓纯文本兄弟节点。
+                    # &nbsp; 归一为空格后按分隔符/连续空格拆分多人
+                    text = get_clean_sibling_text(b)
+                    if text:
+                        actors = [
+                            name for name in re.split(r'[、,，/]|\s{2,}|\xa0', text.replace('\xa0', '  '))
+                            if name.strip()
+                        ]
             # 匹配标签
             elif any(k in key_clean for k in ["ジャンル", "类型", "类别", "标签", "Genre", "genre"]):
                 tags = get_sibling_a_texts(b)
@@ -182,6 +198,13 @@ class Jav321Adapter(BaseAdapter):
             # 剧照通常包含 jp-
             elif "jp-" in src and src.endswith(".jpg"):
                 thumbnail_images.append(src_norm)
+            # Prestige 等片商页面封面形如
+            # .../images/prestige/abf/242/pb_p_abf-242.jpg（无 pl/ps 变体）
+            elif "pb_p_" in src.lower() and src.lower().endswith(".jpg") and any(
+                f"pb_p_{c}" in src.lower()
+                for c in {fallback_code.lower(), fallback_code.lower().replace('-', '_')}
+            ):
+                cover_url = src_norm
                 
         # 兜底海报逻辑：若找不到 pl.jpg，则选取 ps.jpg 或包含番号的第一个有效大图
         if not cover_url:

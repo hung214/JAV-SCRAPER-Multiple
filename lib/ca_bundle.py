@@ -3,6 +3,8 @@
 打包版常被放在 NAS/映射盘（如 Z:\\）上运行，curl 无法从这类网络路径
 读取 certifi 的 CAfile；启动时复制到本机用户目录后即可正常校验 TLS。
 """
+import os
+
 from curl_cffi import requests
 
 import config

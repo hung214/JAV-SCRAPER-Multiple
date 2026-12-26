@@ -60,3 +60,35 @@ def put(platform: str, code: str, detail: dict):
             pass
     except Exception:
         pass
+
+
+def clear(codes=None):
+    """清除磁盘缓存，返回实际删除的条数。
+
+    codes=None：清除全部快取。
+    codes 为番号集合/列表：只清除这些番号的所有平台键位（javdb/jav321 等）。
+    """
+    try:
+        if not CACHE_DIR.exists():
+            return 0
+        if codes is None:
+            count = 0
+            for f in CACHE_DIR.glob("*.json"):
+                try:
+                    f.unlink()
+                    count += 1
+                except OSError:
+                    pass
+            return count
+        count = 0
+        for code in codes:
+            safe = re.sub(r'[^A-Za-z0-9_-]', '_', str(code).upper())
+            for f in CACHE_DIR.glob(f"*_{safe}.json"):
+                try:
+                    f.unlink()
+                    count += 1
+                except OSError:
+                    pass
+        return count
+    except Exception:
+        return 0
