@@ -1387,10 +1387,13 @@ class Controller:
         import time
         from PySide6.QtWidgets import QApplication, QProgressDialog
 
-        dlg = QProgressDialog("正在补 JABLE 标签...", "取消", 0, 0, self.view)
+        dlg = QProgressDialog("正在补 JABLE 标签...", "取消", 0, len(codes), self.view)
         dlg.setWindowTitle("补 JABLE 标签")
         dlg.setWindowModality(Qt.WindowModality.WindowModal)
         dlg.setMinimumDuration(300)
+        dlg.setValue(0)  # 明確進度條並立即顯示（0,0 模式不會自動彈出，看起來像當機）
+        dlg.show()
+        t_start = time.time()
 
         state = {"done": False, "cancelled": False, "done_count": 0, "label": "",
                  "updated": [], "nojable": [], "errors": []}
@@ -1470,11 +1473,21 @@ class Controller:
         threading.Thread(target=work, daemon=True).start()
         while not state["done"]:
             if dlg.wasCanceled():
-                state["cancelled"] = True
+                with state_lock:
+                    state["cancelled"] = True
                 break
+            with state_lock:
+                done_n = state["done_count"]
+                updated_n = len(state["updated"])
+                nojable_n = len(state["nojable"])
+                errors_n = len(state["errors"])
+            dlg.setValue(min(done_n, len(codes)))
+            elapsed = max(time.time() - t_start, 0.001)
+            eta = int(elapsed / max(done_n, 1) * (len(codes) - done_n))
             dlg.setLabelText(
                 f"正在补 JABLE 标签... {state['label']}\n"
-                f"已更新 {len(state['updated'])} / 查无 {len(state['nojable'])} / 错误 {len(state['errors'])}")
+                f"已更新 {updated_n} / 查无 {nojable_n} / 错误 {errors_n}\n"
+                f"已用 {int(elapsed)} 秒，预估剩余 {eta} 秒")
             QApplication.processEvents()
             time.sleep(0.05)
         dlg.close()
