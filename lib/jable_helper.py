@@ -5,6 +5,7 @@ JAVDB 的標籤偏官方分類（單体作品/高清 等），JABLE 的動作標
 刮削後將兩來源去重合併。抓取失敗一律靜默回空，不影響主流程。
 """
 import re
+import threading
 
 from lib.ca_bundle import CALocalSession, prepare_local_ca_bundle
 from lib.logger import get_logger
@@ -17,6 +18,46 @@ JABLE_BASE_URL = "https://jable.tv"
 # （"Just a moment..."，cf-mitigated: challenge），實測 safari17_0 可通過。
 # 任一 profile 拿到 200 即採用；全數失敗回空（交由呼叫端統計/重試）。
 IMPERSONATE_PROFILES = ("chrome120", "safari17_0", "chrome131")
+
+# 批次補標籤加速：
+# 1) 挑戰頁的通過 profile 是站點特性，記住後續請求直接從它開始（省一次白抓）。
+# 2) session 以 (profile, proxy) 為 key 做 thread-local 快取，批次間重用 TLS 連線
+#    （curl_cffi Session 非執行緒安全，故每執行緒各自持有一條）。
+_profile_lock = threading.Lock()
+_preferred_profile = None
+_tls = threading.local()
+
+
+def _get_session(profile: str, proxies: dict):
+    key = (profile, tuple(sorted((proxies or {}).items())))
+    cache = getattr(_tls, "sessions", None)
+    if cache is None:
+        cache = _tls.sessions = {}
+    session = cache.get(key)
+    if session is None:
+        session = CALocalSession(impersonate=profile, ca_bundle=prepare_local_ca_bundle())
+        session.headers.update({"Accept-Language": "zh-TW,zh;q=0.9"})
+        cache[key] = session
+    return session
+
+
+def _drop_session(profile: str, proxies: dict):
+    cache = getattr(_tls, "sessions", None)
+    if cache:
+        cache.pop((profile, tuple(sorted((proxies or {}).items()))), None)
+
+
+def parse_jable_tags_html(html: str) -> list:
+    """regex 輕量解析標籤區塊（免建整份 soup）；解析不出再由呼叫端走完整路徑。"""
+    m = re.search(r'<div[^>]*class="[^"]*\btags\b[^"]*"[^>]*>(.*?)</div>', html, re.S)
+    if not m:
+        return []
+    tags = []
+    for name in re.findall(r'<a[^>]*>([^<]+)</a>', m.group(1)):
+        name = name.strip()
+        if name and name not in tags:
+            tags.append(name)
+    return tags
 
 # JABLE 全站標籤詞庫（nav 目錄實測，8 大分類）。僅供對照與診斷（詞庫外標籤記 debug log），
 # 不做硬過濾——實測存在詞庫外的標籤（如「直接開啪」），硬過濾會漏掉新標籤。
@@ -39,32 +80,62 @@ JABLE_TAG_CATEGORIES = {
 JABLE_KNOWN_TAGS = {t for tags in JABLE_TAG_CATEGORIES.values() for t in tags}
 
 
-def fetch_jable_page_data(code: str, proxies: dict = None, timeout: int = 10) -> dict:
+def fetch_jable_page_data(code: str, proxies: dict = None, timeout: int = 10,
+                          tags_only: bool = False) -> dict:
     """抓取 jable.tv 影片頁，一次取回標籤、女優、標題與封面；失敗回傳空 dict。
 
     演員為空的影片靠 JABLE 補齊（JAV321 對大量冷門片沒有演員欄位）；
     JAVDB/JAV321 全數失敗時（登入頁/限流）也靠本函式取得完整基本資訊。
+
+    tags_only=True：批次補標籤用——regex 直接抽標籤（不建 soup、不取封面演員），
+    版面變動咬不到時自動退回完整解析。配合通過指紋記憶與 thread-local session
+    重用，批次併發時每碼省一次白抓與 TLS 交握。
     """
+    global _preferred_profile
     normalized = str(code or "").strip().lower()
     if not normalized:
         return {}
+    html = None
     try:
-        from bs4 import BeautifulSoup
-        soup = None
-        for profile in IMPERSONATE_PROFILES:
-            try:
-                session = CALocalSession(impersonate=profile, ca_bundle=prepare_local_ca_bundle())
-                session.headers.update({"Accept-Language": "zh-TW,zh;q=0.9"})
-                r = session.get(f"{JABLE_BASE_URL}/videos/{normalized}/",
-                                proxies=proxies, timeout=timeout)
-                if r.status_code == 200:
-                    soup = BeautifulSoup(r.text, "lxml")
-                    break
-                log.debug(f"[JABLE] {normalized} 以 {profile} 取得 {r.status_code}")
-            except Exception as e:
-                log.debug(f"[JABLE] {normalized} 以 {profile} 請求失敗: {e}")
-        if soup is None:
+        with _profile_lock:
+            preferred = _preferred_profile
+        order = [p for p in IMPERSONATE_PROFILES if p != preferred]
+        if preferred in IMPERSONATE_PROFILES:
+            order.insert(0, preferred)
+        url = f"{JABLE_BASE_URL}/videos/{normalized}/"
+        for profile in order:
+            for _retry in (1, 2):  # 連線層錯誤：丟棄快取 session 重建再試一次
+                try:
+                    session = _get_session(profile, proxies)
+                    r = session.get(url, proxies=proxies, timeout=timeout)
+                    if r.status_code == 200:
+                        html = r.text
+                        if profile != preferred:
+                            with _profile_lock:
+                                _preferred_profile = profile  # 記住可通過 CF 的指紋
+                        break
+                    if r.status_code == 404:  # 影片不存在：不必再試其他指紋
+                        log.debug(f"[JABLE] {normalized} 不存在（404）")
+                        return {}
+                    log.debug(f"[JABLE] {normalized} 以 {profile} 取得 {r.status_code}")
+                    break  # 挑戰頁：換指紋而非重建連線
+                except Exception as e:
+                    _drop_session(profile, proxies)
+                    log.debug(f"[JABLE] {normalized} 以 {profile} 請求失敗: {e}")
+            if html is not None:
+                break
+        if html is None:
             return {}
+        if tags_only:
+            tags = parse_jable_tags_html(html)
+            if tags:
+                unknown = [t for t in tags if t not in JABLE_KNOWN_TAGS]
+                if unknown:
+                    log.debug(f"[JABLE] 詞庫外標籤（不過濾，僅記錄）: {unknown}")
+                return {"tags": tags}
+            # 版面變動導致 regex 落空 → 繼續走完整解析
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html, "lxml")
         tags = []
         for a in soup.select(".tags a"):
             name = a.get_text(strip=True)

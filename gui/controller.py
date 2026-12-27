@@ -1356,14 +1356,29 @@ class Controller:
         if not index:
             QMessageBox.information(self.view, "提示", "目标目录中未找到已归档影片。")
             return
-        reply = QMessageBox.question(
-            self.view, "补 JABLE 标签",
+        from PySide6.QtWidgets import QDialogButtonBox, QSpinBox
+        confirm = QDialog(self.view)
+        confirm.setWindowTitle("补 JABLE 标签")
+        v = QVBoxLayout(confirm)
+        v.addWidget(QLabel(
             f"将为 {len(index)} 个已归档番号逐一抓取 JABLE 标签并补写进各自 NFO。\n"
-            "已有标签不会重复写入；JABLE 有 Cloudflare 防护，节奏较慢且部分可能失败（会跳过并统计）。\n\n继续？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if reply != QMessageBox.StandardButton.Yes:
+            "已有标签不会重复写入；JABLE 有 Cloudflare 防护，部分可能失败（会跳过并统计，之后再跑一次可补齐）。\n"
+            "并发数越高越快，但过高可能触发 Cloudflare 验证。"))
+        h = QHBoxLayout()
+        h.addWidget(QLabel("同时下载数（1-20）："))
+        spin = QSpinBox()
+        spin.setRange(1, 20)
+        spin.setValue(int(getattr(config, "JABLE_BACKFILL_WORKERS", 6)))
+        h.addWidget(spin)
+        h.addStretch(1)
+        v.addLayout(h)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(confirm.accept)
+        bb.rejected.connect(confirm.reject)
+        v.addWidget(bb)
+        if confirm.exec() != QDialog.DialogCode.Accepted:
             return
+        backfill_workers = spin.value()
 
         proxies = self.get_active_proxies()
         codes = sorted(index.keys())
@@ -1389,36 +1404,68 @@ class Controller:
                 pass
             return ""
 
-        def work():
-            for i, code in enumerate(codes):
-                if state["cancelled"]:
-                    return
-                state["label"] = f"({i + 1}/{len(codes)}) {code}"
-                folder = index[code]
-                nfo_path = find_nfo(folder)
-                if not nfo_path:
+        from concurrent.futures import ThreadPoolExecutor
+        from lib.rate_limiter import get_limiter
+
+        # 全局限速（每主机），与并发数解耦：worker 只用并发隐藏延迟，不衝高 QPS
+        limiter = get_limiter("jable", float(getattr(config, "JABLE_BACKFILL_INTERVAL", 0.25)))
+        state_lock = threading.Lock()
+        state = {"done": False, "cancelled": False, "done_count": 0, "next": 0, "label": "",
+                 "updated": [], "nojable": [], "errors": []}
+
+        def find_nfo(folder: str) -> str:
+            try:
+                for name in os.listdir(folder):
+                    if name.lower().endswith(".nfo"):
+                        return os.path.join(folder, name)
+            except OSError:
+                pass
+            return ""
+
+        def process_code(code: str, folder: str):
+            nfo_path = find_nfo(folder)
+            if not nfo_path:
+                with state_lock:
                     state["errors"].append(f"{code}: 资料夹内找不到 NFO")
-                    state["done_count"] = i + 1
-                    continue
-                tags = []
-                for _attempt in (1, 2):  # Cloudflare 瞬断重试一次
-                    data = fetch_jable_page_data(code, proxies=proxies, timeout=12)
-                    tags = data.get("tags", [])
-                    if tags:
-                        break
-                    time.sleep(2.0)
-                if not tags:
+                return
+            tags = []
+            for _attempt in (1, 2):  # Cloudflare 瞬断重试一次
+                limiter.acquire()
+                data = fetch_jable_page_data(code, proxies=proxies, timeout=12, tags_only=True)
+                tags = data.get("tags", [])
+                if tags:
+                    break
+                time.sleep(2.5)  # 挑战/失败：拉大间距再试
+            if not tags:
+                with state_lock:
                     state["nojable"].append(code)
-                else:
-                    try:
-                        added = append_tags(nfo_path, tags)
-                        if added:
-                            state["updated"].append(f"{code}(+{added})")
-                    except Exception as e:
-                        state["errors"].append(f"{code}: {e}")
-                state["done_count"] = i + 1
-                time.sleep(1.5)  # JABLE 节奏，避免触发 Cloudflare
-            state["done"] = True
+                return
+            try:
+                added = append_tags(nfo_path, tags)
+                if added:
+                    with state_lock:
+                        state["updated"].append(f"{code}(+{added})")
+            except Exception as e:
+                with state_lock:
+                    state["errors"].append(f"{code}: {e}")
+
+        def worker():
+            while True:
+                with state_lock:
+                    if state["cancelled"] or state["next"] >= len(codes):
+                        return
+                    i = state["next"]
+                    state["next"] += 1
+                    state["label"] = f"({i + 1}/{len(codes)}) {codes[i]}"
+                process_code(codes[i], index[codes[i]])
+                with state_lock:
+                    state["done_count"] += 1
+
+        pool = ThreadPoolExecutor(max_workers=backfill_workers)
+        for _ in range(backfill_workers):
+            pool.submit(worker)
+        pool.shutdown(wait=True)
+        state["done"] = True
 
         threading.Thread(target=work, daemon=True).start()
         while not state["done"]:

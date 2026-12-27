@@ -112,6 +112,11 @@ JAVDB = {
 # 提高并发不会成倍增加请求频率
 SCRAPE_CONCURRENCY = 3
 
+# JABLE 批次補標籤：同時下載數（UI 可 1-20 調整）與全站請求最小間隔（秒，
+# rate_limiter 全域配速，與併發數解耦——worker 多也只會藏在延遲裡，不會衝高 QPS）
+JABLE_BACKFILL_WORKERS = 6
+JABLE_BACKFILL_INTERVAL = 0.25
+
 # 请求头配置
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
