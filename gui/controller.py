@@ -1362,12 +1362,12 @@ class Controller:
         v = QVBoxLayout(confirm)
         v.addWidget(QLabel(
             f"将为 {len(index)} 个已归档番号逐一抓取 JABLE 标签并补写进各自 NFO。\n"
-            "已有标签不会重复写入；JABLE 有 Cloudflare 防护，部分可能失败（会跳过并统计，之后再跑一次可补齐）。\n"
-            "并发数越高越快，但过高可能触发 Cloudflare 验证。"))
+            "已補過的番號會自動跳過（快取）；被 Cloudflare 擋住的之後再跑一次即可補齊。\n"
+            "并发数越高越快，但过高可能触发 Cloudflare 验证（失败会自动放慢节奏）。"))
         h = QHBoxLayout()
-        h.addWidget(QLabel("同时下载数（1-20）："))
+        h.addWidget(QLabel("同时下载数（1-50）："))
         spin = QSpinBox()
-        spin.setRange(1, 20)
+        spin.setRange(1, 50)
         spin.setValue(int(getattr(config, "JABLE_BACKFILL_WORKERS", 6)))
         h.addWidget(spin)
         h.addStretch(1)
@@ -1410,11 +1410,25 @@ class Controller:
         from concurrent.futures import ThreadPoolExecutor
         from lib.rate_limiter import get_limiter
 
-        # 全局限速（每主机），与并发数解耦：worker 只用并发隐藏延迟，不衝高 QPS
-        limiter = get_limiter("jable", float(getattr(config, "JABLE_BACKFILL_INTERVAL", 0.25)))
+        # 全站間隔隨併發數自適應（6 執行緒≈0.25s=4 req/s；50 執行緒≈0.06s≈16 req/s），
+        # 失敗時由 process_code 放大間隔、成功後緩慢回落。與併發數解耦：
+        # worker 只用併發隱藏延遲，QPS 由 limiter 統一控制。
+        base_interval = max(0.06, min(0.4, 1.5 / backfill_workers))
+        limiter = get_limiter("jable", base_interval)
+        limiter.min_interval = base_interval  # 同進程重跑時重置（limiter 是單例）
         state_lock = threading.Lock()
         state = {"done": False, "cancelled": False, "done_count": 0, "next": 0, "label": "",
-                 "updated": [], "nojable": [], "errors": []}
+                 "skipped": 0, "updated": [], "nojable": [], "errors": []}
+
+        # 已補過快取：{番號: NFO mtime_ns}——重跑時直接跳過，免再抓
+        cache_path = os.path.join(str(config.USER_DATA_DIR), "jable_backfill_cache.json")
+        cache = {}
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+        except (OSError, ValueError):
+            cache = {}
+        ok_since_backoff = {"n": 0}
 
         def find_nfo(folder: str) -> str:
             try:
@@ -1431,6 +1445,14 @@ class Controller:
                 with state_lock:
                     state["errors"].append(f"{code}: 资料夹内找不到 NFO")
                 return
+            try:
+                mtime_ns = os.stat(nfo_path).st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            if mtime_ns and cache.get(code) == mtime_ns:
+                with state_lock:  # 先前已補過且 NFO 未再動過 → 直接跳過
+                    state["skipped"] += 1
+                return
             tags = []
             for _attempt in (1, 2):  # Cloudflare 瞬断重试一次
                 limiter.acquire()
@@ -1442,12 +1464,22 @@ class Controller:
             if not tags:
                 with state_lock:
                     state["nojable"].append(code)
+                    limiter.min_interval = min(limiter.min_interval * 1.3, 2.0)  # 被挡→放慢
                 return
             try:
                 added = append_tags(nfo_path, tags)
                 if added:
                     with state_lock:
                         state["updated"].append(f"{code}(+{added})")
+                try:
+                    cache[code] = os.stat(nfo_path).st_mtime_ns  # 記住已補過（寫後 mtime）
+                except OSError:
+                    cache[code] = 0
+                with state_lock:
+                    ok_since_backoff["n"] += 1
+                    if ok_since_backoff["n"] >= 30:  # 連續順利→緩慢回落到 base
+                        ok_since_backoff["n"] = 0
+                        limiter.min_interval = max(base_interval, limiter.min_interval * 0.9)
             except Exception as e:
                 with state_lock:
                     state["errors"].append(f"{code}: {e}")
@@ -1472,6 +1504,11 @@ class Controller:
             for _ in range(backfill_workers):
                 pool.submit(worker)
             pool.shutdown(wait=True)
+            try:  # 收尾：保存已補過快取（取消/完成都保存）
+                with open(cache_path, "w", encoding="utf-8") as f:
+                    json.dump(cache, f, ensure_ascii=False)
+            except OSError:
+                pass
             state["done"] = True
 
         def finish_and_report():
@@ -1484,6 +1521,7 @@ class Controller:
                 return
             summary = [f"更新 {len(state['updated'])} 部：{', '.join(state['updated'][:20]) or '－'}"
                        + ("…" if len(state['updated']) > 20 else ""),
+                       f"跳过（先前已補過）{state['skipped']} 部",
                        f"JABLE 查无/失败 {len(state['nojable'])} 部"
                        + (f"：{', '.join(state['nojable'][:20])}" if state['nojable'] else ""),
                        f"错误 {len(state['errors'])} 项"]
@@ -1507,13 +1545,14 @@ class Controller:
                 updated_n = len(state["updated"])
                 nojable_n = len(state["nojable"])
                 errors_n = len(state["errors"])
+                skipped_n = state["skipped"]
                 label_txt = state["label"]
             dlg.setValue(min(done_n, len(codes)))
             elapsed = max(time.time() - t_start, 0.001)
             eta = int(elapsed / max(done_n, 1) * (len(codes) - done_n))
             dlg.setLabelText(
                 f"正在补 JABLE 标签... {label_txt}\n"
-                f"已更新 {updated_n} / 查无 {nojable_n} / 错误 {errors_n}\n"
+                f"已更新 {updated_n} / 跳过(已补过) {skipped_n} / 查无 {nojable_n} / 错误 {errors_n}\n"
                 f"已用 {int(elapsed)} 秒，预估剩余 {eta} 秒")
 
         timer.timeout.connect(pump)

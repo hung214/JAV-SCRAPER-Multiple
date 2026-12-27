@@ -112,10 +112,10 @@ JAVDB = {
 # 提高并发不会成倍增加请求频率
 SCRAPE_CONCURRENCY = 3
 
-# JABLE 批次補標籤：同時下載數（UI 可 1-20 調整）與全站請求最小間隔（秒，
-# rate_limiter 全域配速，與併發數解耦——worker 多也只會藏在延遲裡，不會衝高 QPS）
+# JABLE 批次補標籤：同時下載數（UI 可 1-50 調整，預設 6）。
+# 全站請求間隔由 controller 依併發數自適應：max(0.06, min(0.4, 1.5/併發))，
+# 失敗自動放寬、成功回落；已補過的番號以 USER_DATA_DIR/jable_backfill_cache.json 跳過。
 JABLE_BACKFILL_WORKERS = 6
-JABLE_BACKFILL_INTERVAL = 0.25
 
 # 请求头配置
 HEADERS = {
