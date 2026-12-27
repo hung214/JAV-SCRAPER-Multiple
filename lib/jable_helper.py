@@ -117,6 +117,12 @@ def fetch_jable_page_data(code: str, proxies: dict = None, timeout: int = 10,
                     if r.status_code == 404:  # 影片不存在：不必再試其他指紋
                         log.debug(f"[JABLE] {normalized} 不存在（404）")
                         return {}
+                    body_low = (r.text or "")[:4000].lower()
+                    if r.status_code == 429 or "1015" in body_low or "rate limit" in body_low:
+                        # Cloudflare 1015／429：IP 已被暫時限流——換指紋也沒用，
+                        # 立刻回報讓呼叫端熔斷冷卻，硬撞只會延長封鎖。
+                        log.debug(f"[JABLE] {normalized} 被限流（{r.status_code}）")
+                        return {"tags": [], "rate_limited": True}
                     log.debug(f"[JABLE] {normalized} 以 {profile} 取得 {r.status_code}")
                     break  # 挑戰頁：換指紋而非重建連線
                 except Exception as e:

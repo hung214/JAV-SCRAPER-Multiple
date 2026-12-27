@@ -1363,7 +1363,7 @@ class Controller:
         v.addWidget(QLabel(
             f"将为 {len(index)} 个已归档番号逐一抓取 JABLE 标签并补写进各自 NFO。\n"
             "已補過的番號會自動跳過（快取）；被 Cloudflare 擋住的之後再跑一次即可補齊。\n"
-            "并发数越高越快，但过高可能触发 Cloudflare 验证（失败会自动放慢节奏）。"))
+            "建議 20~30 併發；過高會被 JABLE 限流（自動冷卻，連續多次會中止，稍後再跑即可）。"))
         h = QHBoxLayout()
         h.addWidget(QLabel("同时下载数（1-50）："))
         spin = QSpinBox()
@@ -1410,15 +1410,17 @@ class Controller:
         from concurrent.futures import ThreadPoolExecutor
         from lib.rate_limiter import get_limiter
 
-        # 全站間隔隨併發數自適應（6 執行緒≈0.25s=4 req/s；50 執行緒≈0.06s≈16 req/s），
+        # 全站間隔隨併發數自適應（6 執行緒≈0.25s=4 req/s；50 執行緒≈0.1s≈10 req/s），
         # 失敗時由 process_code 放大間隔、成功後緩慢回落。與併發數解耦：
         # worker 只用併發隱藏延遲，QPS 由 limiter 統一控制。
-        base_interval = max(0.06, min(0.4, 1.5 / backfill_workers))
+        # 下限 0.1：實測 >10 req/s 會觸發 JABLE Cloudflare 1015 暫時封鎖。
+        base_interval = max(0.1, min(0.4, 1.5 / backfill_workers))
         limiter = get_limiter("jable", base_interval)
         limiter.min_interval = base_interval  # 同進程重跑時重置（limiter 是單例）
         state_lock = threading.Lock()
         state = {"done": False, "cancelled": False, "done_count": 0, "next": 0, "label": "",
-                 "skipped": 0, "updated": [], "nojable": [], "errors": []}
+                 "skipped": 0, "updated": [], "nojable": [], "errors": [],
+                 "cooldown_until": 0.0, "rl_hits": 0, "rl_wait_s": 0, "rl_abort": False}
 
         # 已補過快取：{番號: NFO mtime_ns}——重跑時直接跳過，免再抓
         cache_path = os.path.join(str(config.USER_DATA_DIR), "jable_backfill_cache.json")
@@ -1454,13 +1456,26 @@ class Controller:
                     state["skipped"] += 1
                 return
             tags = []
+            rate_limited = False
             for _attempt in (1, 2):  # Cloudflare 瞬断重试一次
                 limiter.acquire()
                 data = fetch_jable_page_data(code, proxies=proxies, timeout=12, tags_only=True)
                 tags = data.get("tags", [])
-                if tags:
+                rate_limited = bool(data.get("rate_limited"))
+                if tags or rate_limited:
                     break
                 time.sleep(2.5)  # 挑战/失败：拉大间距再试
+            if rate_limited:
+                # 被限流：熔斷——全體 worker 進入指數冷卻；連續 4 次直接中止
+                # （被擋的碼不寫快取，等封鎖解除重跑會自動只補這些）。
+                with state_lock:
+                    state["rl_hits"] += 1
+                    state["rl_wait_s"] = min(60 * (2 ** (state["rl_hits"] - 1)), 600)
+                    state["cooldown_until"] = time.time() + state["rl_wait_s"]
+                    if state["rl_hits"] >= 4:
+                        state["rl_abort"] = True
+                        state["cancelled"] = True
+                return
             if not tags:
                 with state_lock:
                     state["nojable"].append(code)
@@ -1486,6 +1501,11 @@ class Controller:
 
         def worker():
             while True:
+                # 限流熔斷冷卻：全體 worker 暫停出網，倒數結束再繼續
+                while time.time() < state["cooldown_until"]:
+                    if state["cancelled"]:
+                        return
+                    time.sleep(1.0)
                 with state_lock:
                     if state["cancelled"] or state["next"] >= len(codes):
                         return
@@ -1513,6 +1533,15 @@ class Controller:
 
         def finish_and_report():
             dlg.close()
+            if state["rl_abort"]:
+                QMessageBox.information(
+                    self.view, "JABLE 限流中止",
+                    f"连续 {state['rl_hits']} 次被 Cloudflare 限流（Error 1015），已自动中止以避免延长封鎖。\n"
+                    f"本次完成：更新 {len(state['updated'])}、跳过(已补过) {state['skipped']}、"
+                    f"查无 {len(state['nojable'])}、错误 {len(state['errors'])}。\n"
+                    f"未完成的番号没有写入快取——通常等 30~60 分钟再按一次「补JABLE标签」，"
+                    f"会自动只补剩下的部分。")
+                return
             if state["cancelled"]:
                 QMessageBox.information(
                     self.view, "已取消",
@@ -1550,10 +1579,14 @@ class Controller:
             dlg.setValue(min(done_n, len(codes)))
             elapsed = max(time.time() - t_start, 0.001)
             eta = int(elapsed / max(done_n, 1) * (len(codes) - done_n))
+            cool = max(0, int(state["cooldown_until"] - time.time()))
+            status_line = (f"被 JABLE 限流，全體冷卻中…剩 {cool} 秒（第 {state['rl_hits']} 次）"
+                           if cool else
+                           f"已用 {int(elapsed)} 秒，预估剩余 {eta} 秒")
             dlg.setLabelText(
                 f"正在补 JABLE 标签... {label_txt}\n"
                 f"已更新 {updated_n} / 跳过(已补过) {skipped_n} / 查无 {nojable_n} / 错误 {errors_n}\n"
-                f"已用 {int(elapsed)} 秒，预估剩余 {eta} 秒")
+                f"{status_line}")
 
         timer.timeout.connect(pump)
         timer.start(150)
