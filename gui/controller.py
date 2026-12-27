@@ -1464,11 +1464,15 @@ class Controller:
                 with state_lock:
                     state["done_count"] += 1
 
-        pool = ThreadPoolExecutor(max_workers=backfill_workers)
-        for _ in range(backfill_workers):
-            pool.submit(worker)
-        pool.shutdown(wait=True)
-        state["done"] = True
+        def work():
+            # 執行緒池整體必須活在背景執行緒——pool.shutdown(wait=True) 若留在
+            # UI 執行緒會把整個軟體卡到跑完為止（看起來就是當機）。
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(max_workers=backfill_workers)
+            for _ in range(backfill_workers):
+                pool.submit(worker)
+            pool.shutdown(wait=True)
+            state["done"] = True
 
         def finish_and_report():
             dlg.close()
