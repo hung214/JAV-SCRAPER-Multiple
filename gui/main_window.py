@@ -361,6 +361,9 @@ class MainWindow(QMainWindow):
         self.btn_scan_dup = QPushButton("🔍 扫描重复")
         self.btn_scan_dup.setObjectName("ScanDupBtn")
         self.btn_scan_dup.setToolTip("扫描目标保存目录中同番号的重复影片，可合并或删除")
+        self.btn_backfill_tags = QPushButton("🏷 补JABLE标签")
+        self.btn_backfill_tags.setObjectName("BackfillTagsBtn")
+        self.btn_backfill_tags.setToolTip("为已归档影片逐一抓取 JABLE 标签，补写进各自 NFO 的 <tag>（查无/失败会跳过并统计）")
         btn_row1_layout.addWidget(self.btn_clear)
         btn_row1_layout.addWidget(self.btn_remove_selected)
         btn_row1_layout.addWidget(self.btn_retry_failed)
@@ -368,6 +371,7 @@ class MainWindow(QMainWindow):
         btn_row1_layout.addWidget(self.btn_import_dir)
         btn_row1_layout.addWidget(self.btn_add_code)
         btn_row1_layout.addWidget(self.btn_scan_dup)
+        btn_row1_layout.addWidget(self.btn_backfill_tags)
         btn_row1_layout.addWidget(self.btn_settings)
         btn_control_layout.addLayout(btn_row1_layout)
 

@@ -80,6 +80,52 @@ def generate_nfo(data: dict, output_path: str):
     raw_xml = ET.tostring(root, encoding="utf-8")
     parsed = minidom.parseString(raw_xml)
     pretty_xml = parsed.toprettyxml(indent="  ", encoding="utf-8")
-    
+
     with open(output_path, "wb") as f:
         f.write(pretty_xml)
+
+
+def append_tags(nfo_path: str, new_tags: list) -> int:
+    """向既有 NFO 追加缺失的 <tag>（不动 <genre> 与其他字段）。
+
+    与既有 <tag>/<genre> 去重，幂等可重复执行。返回新增数量；
+    XML 解析失败抛异常交由调用方统计。
+    """
+    tree = ET.parse(nfo_path)
+    root = tree.getroot()
+
+    existing = {t.text.strip() for t in root.findall("tag") if t.text}
+    existing |= {g.text.strip() for g in root.findall("genre") if g.text}
+
+    to_add = []
+    for tag in new_tags or []:
+        tag = str(tag).strip()
+        if tag and tag not in existing and tag not in to_add:
+            to_add.append(tag)
+    if not to_add:
+        return 0
+
+    # 插入位置：接在最后一个 <tag> 之后；没有 <tag> 时接在最后一个 <genre> 之后
+    children = list(root)
+    tag_els = root.findall("tag")
+    if tag_els:
+        idx = children.index(tag_els[-1]) + 1
+    else:
+        genre_els = root.findall("genre")
+        idx = children.index(genre_els[-1]) + 1 if genre_els else len(children)
+    for offset, tag in enumerate(to_add):
+        el = ET.Element("tag")
+        el.text = tag
+        root.insert(idx + offset, el)
+
+    # 去掉解析带来的纯空白节点，避免 toprettyxml 产生空行
+    for el in root.iter():
+        if el.text is not None and not el.text.strip():
+            el.text = None
+        if el.tail is not None and not el.tail.strip():
+            el.tail = None
+    raw_xml = ET.tostring(root, encoding="utf-8")
+    pretty_xml = minidom.parseString(raw_xml).toprettyxml(indent="  ", encoding="utf-8")
+    with open(nfo_path, "wb") as f:
+        f.write(pretty_xml)
+    return len(to_add)

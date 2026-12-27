@@ -1,6 +1,5 @@
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Optional
 from lib.logger import get_logger
 
@@ -20,72 +19,33 @@ def build_organized_code_index(
     max_workers: int = 16,
 ) -> dict:
     """
-    单次遍历目标归档目录，返回 {番号大写: 归档文件夹路径} 索引。
-    支持两级结构（演员/番号 或 扁平番号），供批量防重校验一次查完。
+    递归遍历目标归档目录，返回 {番号大写: 归档文件夹路径} 索引。
 
-    网络盘（SMB/NFS）上每次 listdir/stat 都是一趟往返：
-    用 scandir 免掉逐条目 stat，第二层用线程池并发扫，
-    cancel_check 返回 True 时尽快放弃，progress(done, total) 报告二层扫描进度。
+    支持任意层级结构（扁平 [番号]、演员/[番号] 两层，
+    或 {actor_class}/{actors}/{[番号]} 三层模板），供批量防重校验一次查完。
+    目录名符合 [番号] 前缀模式即视为归档文件夹（不再下探其内部）；
+    同名番号保留第一个发现。progress(done, 0) 报告已遍历目录数。
     """
     index = {}
     if not output_dir or not os.path.isdir(output_dir):
         return index
 
     cancelled = cancel_check or (lambda: False)
-    actor_dirs = []
+    seen = 0
     try:
-        with os.scandir(output_dir) as it:
-            for entry in it:
-                if cancelled():
-                    return index
-                try:
-                    if not entry.is_dir():
-                        continue
-                except OSError:
-                    continue
-                m = _CODE_PREFIX_RE.match(entry.name)
+        for dirpath, dirnames, _files in os.walk(output_dir):
+            if cancelled():
+                return {}
+            for name in list(dirnames):
+                m = _CODE_PREFIX_RE.match(name)
                 if m:
-                    # 扁平结构：根目录下直接是番号文件夹
-                    index.setdefault(m.group(1).upper(), entry.path)
-                else:
-                    actor_dirs.append(entry.path)
+                    index.setdefault(m.group(1).upper(), os.path.join(dirpath, name))
+                    dirnames.remove(name)  # 归档文件夹内部不再下探
+            seen += 1
+            if progress:
+                progress(seen, 0)
     except OSError as e:
         log.error(f"检索重复归档文件夹异常: {e}")
-        return index
-
-    def scan_actor_dir(path):
-        found = []
-        try:
-            with os.scandir(path) as it2:
-                for entry in it2:
-                    if cancelled():
-                        break
-                    try:
-                        if not entry.is_dir():
-                            continue
-                    except OSError:
-                        continue
-                    m2 = _CODE_PREFIX_RE.match(entry.name)
-                    if m2:
-                        found.append((m2.group(1).upper(), entry.path))
-        except OSError:
-            pass
-        return found
-
-    total = len(actor_dirs)
-    done = 0
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(scan_actor_dir, p) for p in actor_dirs]
-        for future in as_completed(futures):
-            if cancelled():
-                for f in futures:
-                    f.cancel()
-                break
-            done += 1
-            if progress:
-                progress(done, total)
-            for code, path in future.result():
-                index.setdefault(code, path)
     return index
 
 

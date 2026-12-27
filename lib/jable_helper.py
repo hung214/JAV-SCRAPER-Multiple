@@ -13,6 +13,31 @@ log = get_logger(__name__)
 
 JABLE_BASE_URL = "https://jable.tv"
 
+# TLS 指紋 fallback 鏈：Cloudflare 會針對特定指紋（如 chrome120）出 JS 挑戰頁
+# （"Just a moment..."，cf-mitigated: challenge），實測 safari17_0 可通過。
+# 任一 profile 拿到 200 即採用；全數失敗回空（交由呼叫端統計/重試）。
+IMPERSONATE_PROFILES = ("chrome120", "safari17_0", "chrome131")
+
+# JABLE 全站標籤詞庫（nav 目錄實測，8 大分類）。僅供對照與診斷（詞庫外標籤記 debug log），
+# 不做硬過濾——實測存在詞庫外的標籤（如「直接開啪」），硬過濾會漏掉新標籤。
+JABLE_TAG_CATEGORIES = {
+    "衣著": ["過膝襪", "眼鏡娘", "兔女郎", "漁網", "水着", "肉絲", "婚紗", "黑絲", "獸耳",
+             "和服", "運動裝", "女僕", "Cosplay", "校服", "旗袍", "絲襪", "吊帶襪"],
+    "身材": ["白虎", "貧乳", "美尻", "紋身", "短髮", "嬌小", "軟體", "美腿", "少女", "巨乳",
+             "熟女", "黑肉", "長身"],
+    "交合": ["痙攣", "口交", "乳交", "腳交", "深喉", "接吻", "中出", "潮吹", "口爆", "肛交", "顏射"],
+    "玩法": ["刑具", "綑綁", "凌辱", "瞬間插入", "痴女", "多P", "集團進犯", "調教", "一日十回",
+             "按摩", "痴漢", "男M", "進犯", "泡姬", "3P", "放尿", "泥醉", "露出", "母乳"],
+    "劇情": ["年齡差", "童貞", "時間停止", "NTR", "誘惑", "媚藥", "復仇", "催眠", "出軌", "偷拍",
+             "下雨天", "巨漢", "親屬", "黑人", "醜男", "夫目前犯"],
+    "角色": ["護士", "OL", "偶像", "醫生", "家政婦", "空姐", "未亡人", "搜查官", "球隊經理",
+             "風俗娘", "主播", "家庭教師", "情侶", "逃犯", "人妻", "老師"],
+    "地點": ["洗浴場", "泳池", "學校", "健身房", "汽車", "溫泉", "電車", "便利店", "圖書館",
+             "處女", "廁所", "監獄", "魔鏡號"],
+    "雜項": ["錄像", "綜藝", "感謝祭", "節日", "主題", "4小時以上", "處女作/引退作"],
+}
+JABLE_KNOWN_TAGS = {t for tags in JABLE_TAG_CATEGORIES.values() for t in tags}
+
 
 def fetch_jable_page_data(code: str, proxies: dict = None, timeout: int = 10) -> dict:
     """抓取 jable.tv 影片頁，一次取回標籤、女優、標題與封面；失敗回傳空 dict。
@@ -25,17 +50,29 @@ def fetch_jable_page_data(code: str, proxies: dict = None, timeout: int = 10) ->
         return {}
     try:
         from bs4 import BeautifulSoup
-        session = CALocalSession(impersonate="chrome120", ca_bundle=prepare_local_ca_bundle())
-        session.headers.update({"Accept-Language": "zh-TW,zh;q=0.9"})
-        r = session.get(f"{JABLE_BASE_URL}/videos/{normalized}/", proxies=proxies, timeout=timeout)
-        if r.status_code != 200:
+        soup = None
+        for profile in IMPERSONATE_PROFILES:
+            try:
+                session = CALocalSession(impersonate=profile, ca_bundle=prepare_local_ca_bundle())
+                session.headers.update({"Accept-Language": "zh-TW,zh;q=0.9"})
+                r = session.get(f"{JABLE_BASE_URL}/videos/{normalized}/",
+                                proxies=proxies, timeout=timeout)
+                if r.status_code == 200:
+                    soup = BeautifulSoup(r.text, "lxml")
+                    break
+                log.debug(f"[JABLE] {normalized} 以 {profile} 取得 {r.status_code}")
+            except Exception as e:
+                log.debug(f"[JABLE] {normalized} 以 {profile} 請求失敗: {e}")
+        if soup is None:
             return {}
-        soup = BeautifulSoup(r.text, "lxml")
         tags = []
         for a in soup.select(".tags a"):
             name = a.get_text(strip=True)
             if name and name not in tags:
                 tags.append(name)
+        unknown = [t for t in tags if t not in JABLE_KNOWN_TAGS]
+        if unknown:
+            log.debug(f"[JABLE] 詞庫外標籤（不過濾，僅記錄）: {unknown}")
         # 標題：h4.title 為主（無站名後綴）；JABLE 標題自帶番號前綴，去掉避免
         # 與 {code} 樣板重複（ADN-462 ADN-462 義父の…）
         title = ""

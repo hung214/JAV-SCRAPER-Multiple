@@ -130,6 +130,7 @@ class Controller:
         self.view.btn_add_code.clicked.connect(self.add_code_manually)
         self.view.btn_settings.clicked.connect(self.open_settings_dialog)
         self.view.btn_scan_dup.clicked.connect(self.scan_duplicate_videos)
+        self.view.btn_backfill_tags.clicked.connect(self.backfill_jable_tags)
         self.view.confirm_close_callback = self._confirm_close
         self.view.btn_start.clicked.connect(self.start_scraping)
         self.view.btn_organize.clicked.connect(self.start_organizing)
@@ -1095,6 +1096,9 @@ class Controller:
             if state["total"]:
                 dlg.setLabelText(
                     f"正在检查目标目录中的已归档影片... ({state['scanned']}/{state['total']})")
+            elif state["scanned"]:
+                dlg.setLabelText(
+                    f"正在检查目标目录中的已归档影片... 已扫描 {state['scanned']} 个资料夹")
             QApplication.processEvents()
             time.sleep(0.03)
         dlg.close()
@@ -1331,6 +1335,116 @@ class Controller:
                 os.rmdir(extrafanart)  # 非空自动失败，不误删
             except OSError:
                 pass
+
+    def backfill_jable_tags(self):
+        """為已歸檔影片補上 JABLE 標籤：掃描歸檔索引，逐碼抓 JABLE 寫回 NFO <tag>。
+
+        幂等（已有標籤不重複寫）；JABLE 有 Cloudflare，逐碼放慢節奏、
+        失敗重試一次，仍失敗則跳過並統計，不中斷整批。
+        """
+        from lib.jable_helper import fetch_jable_page_data
+        from lib.nfo_generator import append_tags
+        import time as _time
+
+        output_dir = self.view.path_input.text().strip()
+        if not output_dir or not os.path.isdir(output_dir):
+            QMessageBox.warning(self.view, "警告", "请先选择有效的目标保存路径！")
+            return
+        index = self._scan_organized_index_with_progress(output_dir)
+        if index is None:
+            return  # 用户取消扫描
+        if not index:
+            QMessageBox.information(self.view, "提示", "目标目录中未找到已归档影片。")
+            return
+        reply = QMessageBox.question(
+            self.view, "补 JABLE 标签",
+            f"将为 {len(index)} 个已归档番号逐一抓取 JABLE 标签并补写进各自 NFO。\n"
+            "已有标签不会重复写入；JABLE 有 Cloudflare 防护，节奏较慢且部分可能失败（会跳过并统计）。\n\n继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        proxies = self.get_active_proxies()
+        codes = sorted(index.keys())
+
+        import threading
+        import time
+        from PySide6.QtWidgets import QApplication, QProgressDialog
+
+        dlg = QProgressDialog("正在补 JABLE 标签...", "取消", 0, 0, self.view)
+        dlg.setWindowTitle("补 JABLE 标签")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(300)
+
+        state = {"done": False, "cancelled": False, "done_count": 0, "label": "",
+                 "updated": [], "nojable": [], "errors": []}
+
+        def find_nfo(folder: str) -> str:
+            try:
+                for name in os.listdir(folder):
+                    if name.lower().endswith(".nfo"):
+                        return os.path.join(folder, name)
+            except OSError:
+                pass
+            return ""
+
+        def work():
+            for i, code in enumerate(codes):
+                if state["cancelled"]:
+                    return
+                state["label"] = f"({i + 1}/{len(codes)}) {code}"
+                folder = index[code]
+                nfo_path = find_nfo(folder)
+                if not nfo_path:
+                    state["errors"].append(f"{code}: 资料夹内找不到 NFO")
+                    state["done_count"] = i + 1
+                    continue
+                tags = []
+                for _attempt in (1, 2):  # Cloudflare 瞬断重试一次
+                    data = fetch_jable_page_data(code, proxies=proxies, timeout=12)
+                    tags = data.get("tags", [])
+                    if tags:
+                        break
+                    time.sleep(2.0)
+                if not tags:
+                    state["nojable"].append(code)
+                else:
+                    try:
+                        added = append_tags(nfo_path, tags)
+                        if added:
+                            state["updated"].append(f"{code}(+{added})")
+                    except Exception as e:
+                        state["errors"].append(f"{code}: {e}")
+                state["done_count"] = i + 1
+                time.sleep(1.5)  # JABLE 节奏，避免触发 Cloudflare
+            state["done"] = True
+
+        threading.Thread(target=work, daemon=True).start()
+        while not state["done"]:
+            if dlg.wasCanceled():
+                state["cancelled"] = True
+                break
+            dlg.setLabelText(
+                f"正在补 JABLE 标签... {state['label']}\n"
+                f"已更新 {len(state['updated'])} / 查无 {len(state['nojable'])} / 错误 {len(state['errors'])}")
+            QApplication.processEvents()
+            time.sleep(0.05)
+        dlg.close()
+
+        if state["cancelled"]:
+            QMessageBox.information(
+                self.view, "已取消",
+                f"已处理 {state['done_count']}/{len(codes)} 个番号后取消。\n"
+                f"更新 {len(state['updated'])}、查无 {len(state['nojable'])}、错误 {len(state['errors'])}。")
+            return
+        summary = [f"更新 {len(state['updated'])} 部：{', '.join(state['updated'][:20]) or '－'}"
+                   + ("…" if len(state['updated']) > 20 else ""),
+                   f"JABLE 查无/失败 {len(state['nojable'])} 部"
+                   + (f"：{', '.join(state['nojable'][:20])}" if state['nojable'] else ""),
+                   f"错误 {len(state['errors'])} 项"]
+        summary.extend("  " + e for e in state["errors"][:10])
+        QMessageBox.information(self.view, "补 JABLE 标签完成", "\n".join(summary))
 
     @staticmethod
     def _bucket_by_identity(files: list) -> dict:

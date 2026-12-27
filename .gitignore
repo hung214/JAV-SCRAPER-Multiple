@@ -67,3 +67,6 @@ version_info.txt
 build2/
 dist2/
 dist001/
+
+dist_new/
+build_new/

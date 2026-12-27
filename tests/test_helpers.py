@@ -754,6 +754,50 @@ def test_find_duplicate_video_groups(tmp_path):
     assert find_duplicate_video_groups("") == {}
 
 
+# ---------- duplicate_detector: 歸檔索引（任意層級） ----------
+
+def test_build_organized_code_index_three_levels(tmp_path):
+    """三層模板 {actor_class}/{actors}/{[番號]} 也要掃得到；扁平兩層相容。"""
+    from helpers.duplicate_detector import build_organized_code_index
+    d1 = tmp_path / "1人" / "演員A" / "[ABC-1] x"
+    d2 = tmp_path / "多人" / "演員B" / "[DEF-2] y"
+    flat = tmp_path / "[GHI-3] z"
+    d1.mkdir(parents=True)
+    d2.mkdir(parents=True)
+    flat.mkdir(parents=True)
+
+    idx = build_organized_code_index(str(tmp_path))
+    assert idx["ABC-1"] == str(d1)
+    assert idx["DEF-2"] == str(d2)
+    assert idx["GHI-3"] == str(flat)
+    assert build_organized_code_index("") == {}
+
+
+# ---------- nfo_generator: append_tags 回填 JABLE 標籤 ----------
+
+def test_append_tags_merges_and_idempotent(tmp_path):
+    """追加缺失 <tag>：與既有 tag/genre 去重、插入位置接在 tag 區、重跑冪等。"""
+    import xml.etree.ElementTree as ET
+    from lib.nfo_generator import generate_nfo, append_tags
+    nfo = str(tmp_path / "movie.nfo")
+    generate_nfo({"code": "ABC-123", "title": "測試", "tags": ["中文字幕", "單体作品", "巨乳", "NTR", "凌辱"],
+                  "actors": ["某人"], "date": "2024-01-01"}, nfo)
+
+    added = append_tags(nfo, ["巨乳", "一日十回", "潮吹"])  # 巨乳已在 genre+tag → 跳過
+    assert added == 2
+    root = ET.parse(nfo).getroot()
+    tags = [t.text for t in root.findall("tag")]
+    assert "一日十回" in tags and "潮吹" in tags
+    assert tags.count("巨乳") == 1  # generate_nfo 本就寫入，append 不重複加
+    # 插入位置：tag 應鄰接原有 tag 區（在 actor 之前）
+    first_actor = root.find("actor")
+    assert list(root).index(root.findall("tag")[-1]) < list(root).index(first_actor)
+    # 冪等：再跑一次不新增
+    assert append_tags(nfo, ["一日十回", "潮吹", "巨乳"]) == 0
+    root2 = ET.parse(nfo).getroot()
+    assert len(root2.findall("tag")) == len(tags)
+
+
 def test_find_duplicate_video_groups_cd_segments(tmp_path):
     """CD1/CD2 同夾不算重複（分段獨立）；同分段多份拷貝才算；_副本 鏈不影響分段判定。"""
     from helpers.duplicate_detector import find_duplicate_video_groups
