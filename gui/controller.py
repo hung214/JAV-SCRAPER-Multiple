@@ -1470,41 +1470,51 @@ class Controller:
         pool.shutdown(wait=True)
         state["done"] = True
 
-        threading.Thread(target=work, daemon=True).start()
-        while not state["done"]:
+        def finish_and_report():
+            dlg.close()
+            if state["cancelled"]:
+                QMessageBox.information(
+                    self.view, "已取消",
+                    f"已处理 {state['done_count']}/{len(codes)} 个番号后取消。\n"
+                    f"更新 {len(state['updated'])}、查无 {len(state['nojable'])}、错误 {len(state['errors'])}。")
+                return
+            summary = [f"更新 {len(state['updated'])} 部：{', '.join(state['updated'][:20]) or '－'}"
+                       + ("…" if len(state['updated']) > 20 else ""),
+                       f"JABLE 查无/失败 {len(state['nojable'])} 部"
+                       + (f"：{', '.join(state['nojable'][:20])}" if state['nojable'] else ""),
+                       f"错误 {len(state['errors'])} 项"]
+            summary.extend("  " + e for e in state["errors"][:10])
+            QMessageBox.information(self.view, "补 JABLE 标签完成", "\n".join(summary))
+
+        # 進度用 QTimer 排程（事件迴圈原生驅動，UI 不會被 worker 搶 GIL 卡到沒回應），
+        # 不再用 processEvents() 手動幫浦。
+        timer = QTimer(self.view)
+
+        def pump():
             if dlg.wasCanceled():
                 with state_lock:
                     state["cancelled"] = True
-                break
+            if state["done"]:
+                timer.stop()
+                finish_and_report()
+                return
             with state_lock:
                 done_n = state["done_count"]
                 updated_n = len(state["updated"])
                 nojable_n = len(state["nojable"])
                 errors_n = len(state["errors"])
+                label_txt = state["label"]
             dlg.setValue(min(done_n, len(codes)))
             elapsed = max(time.time() - t_start, 0.001)
             eta = int(elapsed / max(done_n, 1) * (len(codes) - done_n))
             dlg.setLabelText(
-                f"正在补 JABLE 标签... {state['label']}\n"
+                f"正在补 JABLE 标签... {label_txt}\n"
                 f"已更新 {updated_n} / 查无 {nojable_n} / 错误 {errors_n}\n"
                 f"已用 {int(elapsed)} 秒，预估剩余 {eta} 秒")
-            QApplication.processEvents()
-            time.sleep(0.05)
-        dlg.close()
 
-        if state["cancelled"]:
-            QMessageBox.information(
-                self.view, "已取消",
-                f"已处理 {state['done_count']}/{len(codes)} 个番号后取消。\n"
-                f"更新 {len(state['updated'])}、查无 {len(state['nojable'])}、错误 {len(state['errors'])}。")
-            return
-        summary = [f"更新 {len(state['updated'])} 部：{', '.join(state['updated'][:20]) or '－'}"
-                   + ("…" if len(state['updated']) > 20 else ""),
-                   f"JABLE 查无/失败 {len(state['nojable'])} 部"
-                   + (f"：{', '.join(state['nojable'][:20])}" if state['nojable'] else ""),
-                   f"错误 {len(state['errors'])} 项"]
-        summary.extend("  " + e for e in state["errors"][:10])
-        QMessageBox.information(self.view, "补 JABLE 标签完成", "\n".join(summary))
+        timer.timeout.connect(pump)
+        timer.start(150)
+        threading.Thread(target=work, daemon=True).start()
 
     @staticmethod
     def _bucket_by_identity(files: list) -> dict:
